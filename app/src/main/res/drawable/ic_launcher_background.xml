@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#12121C"
+        android:pathData="M0,0h108v108h-108z"/>
+    <!-- piano-roll grid lines -->
+    <path android:fillColor="#23233A"
+        android:pathData="M18,66h72v2h-72zM18,76h72v2h-72zM18,86h72v2h-72zM18,96h72v2h-72z"/>
+    <path android:fillColor="#23233A"
+        android:pathData="M30,64v36h2v-36zM42,64v36h2v-36zM54,64v36h2v-36zM66,64v36h2v-36zM78,64v36h2v-36z"/>
+</vector>

@@ -1,0 +1,10 @@
+*.apk
+.gradle/
+build/
+app/build/
+local.properties
+*.n64
+*.z64
+*.v64
+app/src/main/jniLibs/
+*.idsig
