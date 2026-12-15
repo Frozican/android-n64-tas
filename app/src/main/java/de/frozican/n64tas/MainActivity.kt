@@ -64,6 +64,7 @@ class MainActivity : Activity() {
 
     private lateinit var game: GameView
     private lateinit var piano: PianoRollView
+    private lateinit var stickPad: StickPadView
     private lateinit var info: TextView
     private lateinit var playBtn: Button
     private lateinit var modeBtn: Button
@@ -133,10 +134,9 @@ class MainActivity : Activity() {
             padBtn("B", 1), padBtn("A", 0), padBtn("Z", 2), padBtn("Sta", 3),
             padBtn("L", 4), padBtn("R", 5),
         ))
-        // live analog stick pad (drag = stick, release = center)
-        root.addView(StickPadView(this).apply {
-            onStick = { x, y -> liveStickX = x; liveStickY = y }
-        }, LinearLayout.LayoutParams(-1, 220))
+        // live analog stick pad (drag = stick, position persists on release)
+        stickPad = StickPadView(this).apply { onStick = { x, y -> onLiveStick(x, y) } }
+        root.addView(stickPad, LinearLayout.LayoutParams(-1, 220))
         piano = PianoRollView(this).apply {
             movie = this@MainActivity.movie
             onEdit = { f ->
@@ -281,7 +281,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.1.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.2.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .m64 Import/Export, Video-Export (MP4).\nCore: Mupen64Plus-Next GLES3 (libretro).\n" +
@@ -339,7 +339,9 @@ class MainActivity : Activity() {
     private fun help() = AlertDialog.Builder(this)
         .setTitle(L.t("N64 TAS Hilfe", "N64 TAS Help")).setMessage(
         L.t("1. ROM laden (deine eigene .n64/.z64/.v64).\n" +
-        "2. REC: mit Gamepad-Buttons spielen, Inputs werden pro Frame aufgenommen. " +
+        "2. REC: mit Gamepad-Buttons + Stick-Pad spielen, Inputs werden pro Frame aufgenommen. " +
+        "Stick-Werte landen automatisch in den SX/SY-Spalten der Piano Roll, bleiben beim Loslassen stehen (Doppeltipp = Mitte) " +
+        "und lassen sich pausiert für den aktuellen Frame einstellen. " +
         "PLAYBACK: Movie-Inputs werden abgespielt.\n" +
         "3. Piano Roll (vertikal): Spalten = Buttons + Stick X/Y (SX/SY antippen = Wert -128..127 einstellen), Zeilen = Frames nach unten. " +
         "Zelle antippen/ziehen = Input setzen/löschen. " +
@@ -354,7 +356,9 @@ class MainActivity : Activity() {
         "☰-Menü oben links: ROM/Movie/Savestates/Einstellungen (Ton, Speed, RAM, Sprache DE/EN).\n" +
         "Core: Mupen64Plus-Next GLES3 (libretro).",
         "1. Load a ROM (your own .n64/.z64/.v64).\n" +
-        "2. REC: play with the gamepad buttons, inputs are recorded per frame. " +
+        "2. REC: play with the gamepad buttons + stick pad, inputs are recorded per frame. " +
+        "Stick values are written into the SX/SY piano-roll columns automatically, persist on release (double-tap = center) " +
+        "and can be set for the current frame while paused. " +
         "PLAYBACK: movie inputs are played back.\n" +
         "3. Piano roll (vertical): columns = buttons + stick X/Y (tap SX/SY = set value -128..127), rows = frames going down. " +
         "Tap/drag a cell = set/clear input. " +
@@ -393,6 +397,26 @@ class MainActivity : Activity() {
         // cap: Mupen64Plus-Next state ~0.8 MB each
         while (snapshots.size > 24) snapshots.remove(snapshots.keys.firstOrNull { it != 0 } ?: break)
     }
+    /** Stick pad moved: value persists and is recorded into the piano roll.
+     * While paused it edits the current frame's SX/SY immediately; during
+     * REC playback stepFrame() writes it into every frame. During PLAYBACK
+     * playback it never overwrites movie inputs. */
+    private fun onLiveStick(x: Int, y: Int) {
+        liveStickX = x; liveStickY = y
+        if (!playing) {
+            if (frame < movie.inputs.size) movie.setStick(frame, x, y)
+            else movie.set(frame, Movie.pack(liveButtons, x, y))
+            snapshots.keys.removeAll { it > frame }
+            autosave()
+        }
+        if (::piano.isInitialized) { piano.currentFrame = frame; piano.invalidate() }
+        if (romLoaded) refresh()
+    }
+    /** Show the current frame's stick values on the pad (seek/pause/edit). */
+    private fun syncStickPad() {
+        liveStickX = movie.stickX(frame); liveStickY = movie.stickY(frame)
+        if (::stickPad.isInitialized) stickPad.setPosition(liveStickX, liveStickY)
+    }
     private fun stepFrame() {
         if (!romLoaded) return
         if (frame % 120 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
@@ -410,7 +434,7 @@ class MainActivity : Activity() {
             Native.runFrame(movie.buttons(frame), movie.stickX(frame), movie.stickY(frame)); frame++
         }
         discardAudio(); flushAudio()
-        refresh()
+        syncStickPad(); refresh()
     }
     private fun togglePlay() {
         if (!romLoaded) { toast(L.t("Erst ROM laden", "Load a ROM first")); return }
@@ -450,6 +474,8 @@ class MainActivity : Activity() {
                     (Native.readRam(0, 16)?.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) } ?: "-") else ""
         }
         piano.currentFrame = frame
+        if (!recordMode && ::stickPad.isInitialized)
+            stickPad.setPosition(movie.stickX(frame), movie.stickY(frame))
         game.invalidate(); piano.invalidate()
     }
 
@@ -598,12 +624,14 @@ class MainActivity : Activity() {
                 if (axis == 0) movie.setStick(f, v, movie.stickY(f))
                 else movie.setStick(f, movie.stickX(f), v)
                 snapshots.keys.removeAll { it > f }
+                if (f == frame) syncStickPad()
                 autosave(); refresh()
             }
             .setNeutralButton("0") { _, _ ->
                 if (axis == 0) movie.setStick(f, 0, movie.stickY(f))
                 else movie.setStick(f, movie.stickX(f), 0)
                 snapshots.keys.removeAll { it > f }
+                if (f == frame) syncStickPad()
                 autosave(); refresh()
             }
             .setNegativeButton(L.t("Abbrechen", "Cancel"), null)

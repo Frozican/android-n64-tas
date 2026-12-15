@@ -9,11 +9,15 @@ import android.view.View
 import kotlin.math.min
 import kotlin.math.sqrt
 
-/** Live analog stick pad for REC mode: drag = stick -128..127, release = center. */
+/** Live analog stick pad: drag = stick -128..127. Position PERSISTS on
+ * release (so it can be recorded frame by frame); double-tap = center. */
 class StickPadView(ctx: Context) : View(ctx) {
     var onStick: ((x: Int, y: Int) -> Unit)? = null
     private var nx = 0f // -1..1
     private var ny = 0f // -1..1, up positive
+    private var lastTapMs = 0L
+    /** Sync pad knob to a movie frame's stick values (seek/playback/edit). */
+    fun setPosition(x: Int, y: Int) { nx = x / 127f; ny = y / 127f; invalidate() }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     override fun onDraw(c: Canvas) {
@@ -29,14 +33,14 @@ class StickPadView(ctx: Context) : View(ctx) {
         paint.color = Color.rgb(80, 200, 255)
         c.drawCircle(cx + nx * r, cy - ny * r, 34f, paint)
         paint.color = Color.WHITE; paint.textSize = 30f
-        c.drawText("Stick (${(nx * 127).toInt()},${(ny * 127).toInt()})", 24f, 40f, paint)
+        c.drawText("Stick (${(nx * 127).toInt()},${(ny * 127).toInt()})  2x tap = 0,0", 24f, 40f, paint)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val cx = width / 2f; val cy = height / 2f
         val r = min(width, height) / 2f - 16f
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+            MotionEvent.ACTION_MOVE -> {
                 var dx = (e.x - cx) / r; var dy = -(e.y - cy) / r
                 val len = sqrt(dx * dx + dy * dy)
                 if (len > 1f) { dx /= len; dy /= len }
@@ -45,9 +49,24 @@ class StickPadView(ctx: Context) : View(ctx) {
                     (ny * 127).toInt().coerceIn(-128, 127))
                 invalidate()
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                nx = 0f; ny = 0f; onStick?.invoke(0, 0); invalidate()
+            MotionEvent.ACTION_DOWN -> {
+                val now = System.currentTimeMillis()
+                if (now - lastTapMs < 300) { // double-tap centers the stick
+                    nx = 0f; ny = 0f; onStick?.invoke(0, 0); invalidate(); lastTapMs = 0L
+                    return true
+                }
+                lastTapMs = now
+                var dx = (e.x - cx) / r; var dy = -(e.y - cy) / r
+                val len = sqrt(dx * dx + dy * dy)
+                if (len > 1f) { dx /= len; dy /= len }
+                nx = dx; ny = dy
+                onStick?.invoke((nx * 127).toInt().coerceIn(-128, 127),
+                    (ny * 127).toInt().coerceIn(-128, 127))
+                invalidate()
             }
+            // ACTION_UP/CANCEL: keep position! The held stick value stays
+            // active and is recorded into every following REC frame until
+            // the user drags it elsewhere or double-taps to center.
         }
         return true
     }

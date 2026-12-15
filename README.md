@@ -5,13 +5,16 @@ frame, edit inputs (buttons + analog stick) in a piano roll, and save
 your movie. Sister project of
 [android-snes-tas](https://github.com/Frozican/android-snes-tas).
 
-## Features (v0.1)
+## Features (v0.2)
 - Load a ROM via file picker (your own `.n64`/`.z64`/`.v64`, copied internally)
 - Play/pause, frame advance, rewind (−60 frames), reset/seek
 - Speed 0.25× / 0.5× / 1× / 2× / 4×
 - REC mode (on-screen gamepad + analog stick pad, inputs recorded per
   frame) and PLAYBACK mode (plays the movie back; Play never
-  overwrites inputs)
+  overwrites inputs). Stick-pad values are written into the SX/SY
+  piano-roll columns automatically, persist when you let go
+  (double-tap the pad to center), and moving the pad while paused
+  edits the current frame's SX/SY — no manual per-frame slider work
 - **Piano roll** (vertical, portrait): columns = 14 buttons
   (A B Z Start L R C↑ C↓ C← C→ D↑ D↓ D← D→) plus stick X/Y columns
   (SX/SY — tap a cell to set the value −128..127 with a slider),
