@@ -377,7 +377,9 @@ class MainActivity : Activity() {
     // ---- emulation core glue ----
     private fun corePath(): String {
         val dir = applicationInfo.nativeLibraryDir
-        return "$dir/libcore_Mupen64Plus-Next.so"
+        val expected = File(dir, "libcore_mupen64plus_next_gles3.so")
+        if (expected.exists()) return expected.absolutePath
+        return File(dir).listFiles()?.firstOrNull { it.name.startsWith("libcore") && it.name.endsWith(".so") }?.absolutePath ?: expected.absolutePath
     }
     private fun loadRom(file: File, name: String) {
         pause()
