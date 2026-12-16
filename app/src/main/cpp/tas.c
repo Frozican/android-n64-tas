@@ -10,9 +10,14 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <android/log.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
-#define LOG(...) __android_log_print(ANDROID_LOG_INFO,"n64tas",__VA_ARGS__)
+static void flog(const char*fmt,...);
+#define LOG(...) flog(__VA_ARGS__)
 typedef bool (*env_fn)(unsigned, void*);
 typedef void (*video_fn)(const void*, unsigned, unsigned, size_t);
 typedef void (*audio_fn)(int16_t,int16_t);
@@ -58,7 +63,21 @@ static int pixel_format=1;
 static int fb_w=320, fb_h=240;
 static uint32_t *fb=NULL; static int fb_cap=0;
 static char sysdir[512]="/data/local/tmp";
-static char last_error[256]="";
+static char savedir[640]="/data/local/tmp";
+static char last_error[512]="";
+static FILE *log_file=NULL;
+static void flog(const char*fmt,...){
+    char buf[1024]; va_list ap; va_start(ap,fmt);
+    vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO,"n64tas","%s",buf);
+    if(log_file){ fprintf(log_file,"%s\n",buf); fflush(log_file); }
+}
+static void log_open(void){
+    if(log_file){ fclose(log_file); log_file=NULL; }
+    char path[700]; snprintf(path,sizeof path,"%s/n64tas.log",sysdir);
+    log_file=fopen(path,"w");
+    flog("=== N64 TAS v0.6 log, pid=%d tid=%ld ===",(int)getpid(),(long)syscall(186));
+}
 static bool core_initialized=false, game_loaded=false, software_mode=false;
 static long frames_run=0;
 static void *rom_buf=NULL;
@@ -69,31 +88,76 @@ static EGLContext egl_ctx=EGL_NO_CONTEXT;
 static EGLSurface egl_surf=EGL_NO_SURFACE;
 static GLuint hw_fbo=0, hw_tex=0, hw_depth=0;
 static bool hw_bottom_left=true;
+static int egl_ctx_version=3;
 static bool egl_setup(void){
     if(egl_ctx!=EGL_NO_CONTEXT) return true;
     egl_dpy=eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if(egl_dpy==EGL_NO_DISPLAY){ snprintf(last_error,sizeof last_error,"eglGetDisplay failed"); return false; }
-    if(!eglInitialize(egl_dpy,NULL,NULL)){ snprintf(last_error,sizeof last_error,"eglInitialize failed"); return false; }
+    if(egl_dpy==EGL_NO_DISPLAY){ snprintf(last_error,sizeof last_error,"eglGetDisplay failed err=0x%x",eglGetError()); flog("%s",last_error); return false; }
+    EGLint major=0,minor=0;
+    if(!eglInitialize(egl_dpy,&major,&minor)){ snprintf(last_error,sizeof last_error,"eglInitialize failed err=0x%x",eglGetError()); flog("%s",last_error); return false; }
+    const char*ext=eglQueryString(egl_dpy,EGL_EXTENSIONS);
+    flog("EGL %d.%d vendor=%s version=%s surfaceless=%d",major,minor,
+        eglQueryString(egl_dpy,EGL_VENDOR),eglQueryString(egl_dpy,EGL_VERSION),
+        ext&&strstr(ext,"EGL_KHR_surfaceless_context")?1:0);
     eglBindAPI(EGL_OPENGL_ES_API);
-    const EGLint cfg_attrs[]={EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,
-        EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,
-        EGL_DEPTH_SIZE,24,EGL_STENCIL_SIZE,8,EGL_NONE};
-    EGLConfig cfg; EGLint n=0;
-    if(!eglChooseConfig(egl_dpy,cfg_attrs,&cfg,1,&n)||n<1){
-        snprintf(last_error,sizeof last_error,"eglChooseConfig failed"); return false; }
+    // Fallback chain: our FBO provides depth/stencil, so the EGL config
+    // does not need them. Some drivers (Xclipse/Mali) offer no pbuffer
+    // config with depth24+stencil8+ES3 -- that must not kill ROM loading.
+    static const EGLint cfgs[][13]={
+        {EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,
+         EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE,0,0},
+        {EGL_SURFACE_TYPE,EGL_PBUFFER_BIT|EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,
+         EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_NONE,0,0,0},
+        {EGL_RENDERABLE_TYPE,EGL_OPENGL_ES3_BIT,EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,
+         EGL_BLUE_SIZE,8,EGL_NONE,0,0,0,0},
+        {EGL_SURFACE_TYPE,EGL_PBUFFER_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,
+         EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_NONE,0,0,0},
+    };
+    EGLConfig cfg=NULL; EGLint n=0;
+    for(int i=0;i<4;i++){
+        if(eglChooseConfig(egl_dpy,cfgs[i],&cfg,1,&n)&&n>=1){ flog("eglChooseConfig variant %d ok",i); break; }
+        flog("eglChooseConfig variant %d failed err=0x%x",i,eglGetError()); cfg=NULL;
+    }
+    if(!cfg){ snprintf(last_error,sizeof last_error,"eglChooseConfig failed err=0x%x",eglGetError()); flog("%s",last_error); return false; }
+    const EGLint ctx_attrs[]={EGL_CONTEXT_CLIENT_VERSION,egl_ctx_version,EGL_NONE};
+    egl_ctx=eglCreateContext(egl_dpy,cfg,EGL_NO_CONTEXT,ctx_attrs);
+    if(egl_ctx==EGL_NO_CONTEXT){
+        flog("eglCreateContext v%d failed err=0x%x, retry v3",egl_ctx_version,eglGetError());
+        const EGLint ctx3[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE};
+        egl_ctx=eglCreateContext(egl_dpy,cfg,EGL_NO_CONTEXT,ctx3);
+    }
+    if(egl_ctx==EGL_NO_CONTEXT){ snprintf(last_error,sizeof last_error,"eglCreateContext failed err=0x%x",eglGetError()); flog("%s",last_error); return false; }
+    // Prefer surfaceless; fall back to a pbuffer.
+    if(ext&&strstr(ext,"EGL_KHR_surfaceless_context")){
+        if(eglMakeCurrent(egl_dpy,EGL_NO_SURFACE,EGL_NO_SURFACE,egl_ctx)){
+            egl_surf=EGL_NO_SURFACE; flog("EGL surfaceless context current");
+            flog("GL vendor=%s renderer=%s version=%s",
+                glGetString(GL_VENDOR),glGetString(GL_RENDERER),glGetString(GL_VERSION));
+            return true;
+        }
+        flog("surfaceless eglMakeCurrent failed err=0x%x, trying pbuffer",eglGetError());
+    }
     const EGLint surf_attrs[]={EGL_WIDTH,HW_W,EGL_HEIGHT,HW_H,EGL_NONE};
     egl_surf=eglCreatePbufferSurface(egl_dpy,cfg,surf_attrs);
-    const EGLint ctx_attrs[]={EGL_CONTEXT_CLIENT_VERSION,3,EGL_NONE};
-    egl_ctx=eglCreateContext(egl_dpy,cfg,EGL_NO_CONTEXT,ctx_attrs);
-    if(egl_surf==EGL_NO_SURFACE||egl_ctx==EGL_NO_CONTEXT){
-        snprintf(last_error,sizeof last_error,"eglCreateContext/Surface failed"); return false; }
+    if(egl_surf==EGL_NO_SURFACE){
+        const EGLint small[]={EGL_WIDTH,64,EGL_HEIGHT,64,EGL_NONE};
+        egl_surf=eglCreatePbufferSurface(egl_dpy,cfg,small);
+    }
+    if(egl_surf==EGL_NO_SURFACE){ snprintf(last_error,sizeof last_error,"eglCreatePbufferSurface failed err=0x%x",eglGetError()); flog("%s",last_error); return false; }
+    if(!eglMakeCurrent(egl_dpy,egl_surf,egl_surf,egl_ctx)){
+        snprintf(last_error,sizeof last_error,"eglMakeCurrent failed err=0x%x",eglGetError()); flog("%s",last_error); return false; }
+    flog("EGL pbuffer context current");
+    flog("GL vendor=%s renderer=%s version=%s",
+        glGetString(GL_VENDOR),glGetString(GL_RENDERER),glGetString(GL_VERSION));
     return true;
 }
+static bool hw_active=false;
 static bool egl_make_current(void){
     if(!egl_setup()) return false;
     if(eglGetCurrentContext()==egl_ctx) return true;
     if(!eglMakeCurrent(egl_dpy,egl_surf,egl_surf,egl_ctx)){
-        snprintf(last_error,sizeof last_error,"eglMakeCurrent failed"); return false; }
+        snprintf(last_error,sizeof last_error,"eglMakeCurrent failed err=0x%x",eglGetError());
+        flog("%s",last_error); return false; }
     return true;
 }
 static void hw_ensure_fbo(void){
@@ -113,84 +177,135 @@ static void hw_ensure_fbo(void){
     glBindFramebuffer(GL_FRAMEBUFFER,0);
 }
 static uintptr_t hw_get_fb(void){ hw_ensure_fbo(); return (uintptr_t)hw_fbo; }
-static void* hw_get_proc(const char*sym){ return (void*)eglGetProcAddress(sym); }
+static void* hw_get_proc(const char*sym){
+    void*p=(void*)eglGetProcAddress(sym);
+    if(p) return p;
+    // eglGetProcAddress only guarantees extension functions; on some
+    // drivers (Xclipse/Mali) core GLES symbols return NULL there and the
+    // core then calls through null pointers. Fall back to the GLES lib.
+    static void*gles=NULL;
+    if(!gles){ gles=dlopen("libGLESv3.so",RTLD_NOW|RTLD_LOCAL);
+               if(!gles) gles=dlopen("libGLESv2.so",RTLD_NOW|RTLD_LOCAL); }
+    if(gles) p=dlsym(gles,sym);
+    if(!p) p=dlsym(RTLD_DEFAULT,sym);
+    if(!p) flog("get_proc_address: %s NOT FOUND",sym);
+    return p;
+}
 static void core_log(int level,const char*fmt,...){
     char buf[512]; va_list ap; va_start(ap,fmt);
     vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
-    __android_log_print(level<=1?ANDROID_LOG_ERROR:ANDROID_LOG_INFO,"n64tas-core","%s",buf);
+    flog("[core %d] %s",level,buf);
 }
 static const char* core_option(const char*key){
-    if(!strcmp(key,"mupen64plus-rdp-plugin")) return software_mode?"angrylion":"gliden64";
-    if(!strcmp(key,"mupen64plus-rsp-plugin")) return software_mode?"cxd4":"hle";
-    if(!strcmp(key,"mupen64plus-cpucore")) return software_mode?"cached_interpreter":"dynamic_recompiler";
-    if(!strcmp(key,"mupen64plus-43screensize")) return "320x240";
-    if(!strcmp(key,"mupen64plus-169screensize")) return "640x360";
-    if(!strcmp(key,"mupen64plus-EnableFBEmulation")) return "True";
-    if(!strcmp(key,"mupen64plus-EnableCopyColorToRDRAM")) return "Off";
-    if(!strcmp(key,"mupen64plus-EnableCopyDepthToRDRAM")) return "Off";
-    if(!strcmp(key,"mupen64plus-EnableCopyColorFromRDRAM")) return "Off";
-    if(!strcmp(key,"mupen64plus-EnableNativeResTexrects")) return "False";
-    if(!strcmp(key,"mupen64plus-ThreadedRenderer")) return "False";
-    if(!strcmp(key,"mupen64plus-CountPerOp")) return "1";
-    if(!strcmp(key,"mupen64plus-CountPerScanline")) return "0";
-    if(!strcmp(key,"mupen64plus-UseNativeResolutionFactor")) return "1";
-    if(!strcmp(key,"mupen64plus-Framerate")) return "Original";
-    if(!strcmp(key,"mupen64plus-astick-deadzone")) return "0";
-    if(!strcmp(key,"mupen64plus-astick-sensitivity")) return "100";
-    return NULL;
+    const char*v=NULL;
+    if(!strcmp(key,"mupen64plus-rdp-plugin")) v=software_mode?"angrylion":"gliden64";
+    else if(!strcmp(key,"mupen64plus-rsp-plugin")) v=software_mode?"cxd4":"hle";
+    else if(!strcmp(key,"mupen64plus-cpucore")) v=software_mode?"cached_interpreter":"dynamic_recompiler";
+    else if(!strcmp(key,"mupen64plus-43screensize")) v="320x240";
+    else if(!strcmp(key,"mupen64plus-169screensize")) v="640x360";
+    else if(!strcmp(key,"mupen64plus-EnableFBEmulation")) v="True";
+    else if(!strcmp(key,"mupen64plus-EnableCopyColorToRDRAM")) v="Off";
+    else if(!strcmp(key,"mupen64plus-EnableCopyDepthToRDRAM")) v="Off";
+    else if(!strcmp(key,"mupen64plus-EnableCopyColorFromRDRAM")) v="False";
+    else if(!strcmp(key,"mupen64plus-EnableNativeResTexrects")) v="Disabled";
+    else if(!strcmp(key,"mupen64plus-ThreadedRenderer")) v="False";
+    else if(!strcmp(key,"mupen64plus-CountPerOp")) v="1";
+    else if(!strcmp(key,"mupen64plus-CountPerScanline")) v="0";
+    else if(!strcmp(key,"mupen64plus-EnableNativeResFactor")) v="1";
+    else if(!strcmp(key,"mupen64plus-Framerate")) v="Original";
+    else if(!strcmp(key,"mupen64plus-astick-deadzone")) v="0";
+    else if(!strcmp(key,"mupen64plus-astick-sensitivity")) v="100";
+    else if(!strcmp(key,"mupen64plus-angrylion-multithread")) v="all threads";
+    else if(!strcmp(key,"mupen64plus-angrylion-sync")) v="Low";
+    else if(!strcmp(key,"mupen64plus-angrylion-overscan")) v="enabled";
+    else if(!strcmp(key,"mupen64plus-pak1")) v="memory";
+    else if(!strcmp(key,"mupen64plus-pak2")) v="none";
+    else if(!strcmp(key,"mupen64plus-pak3")) v="none";
+    else if(!strcmp(key,"mupen64plus-pak4")) v="none";
+    flog("option %s = %s",key,v?v:"(core default)");
+    return v;
 }
-// Environment callback: ONLY answer true for commands we fully implement.
-// Returning true for GET_* commands without filling the struct makes the
-// core dereference uninitialised data -> segfault on ROM load (v0.3 bug).
+// Environment callback with CORRECT libretro command numbers (v0.5 had
+// several wrong: 53 is SET_CORE_OPTIONS not GET_CORE_OPTIONS_VERSION=52,
+// 56 is GET_PREFERRED_HW_RENDER, 61 GET_INPUT_MAX_USERS, 63
+// SET_MINIMUM_AUDIO_LATENCY, and the EXPERIMENTAL ones need |0x10000).
+// Never write into SET_* structs; only fill GET_* outputs.
+static ctx_reset_fn hw_context_reset=NULL, hw_context_destroy=NULL;
 static bool env_cb(unsigned cmd, void *data){
     switch(cmd){
-        case 1: return true; // SET_ROTATION (ignored)
+        case 1: return true; // SET_ROTATION
         case 2: *(bool*)data=false; return true; // GET_OVERSCAN
         case 3: *(bool*)data=true; return true; // GET_CAN_DUPE
         case 6: { struct { const char*msg; unsigned frames; } *m=data;
-            if(m && m->msg) LOG("core: %s",m->msg); return true; } // SET_MESSAGE
-        case 7: LOG("core requested shutdown"); return true; // SHUTDOWN
-        case 8: return true; // SET_PERFORMANCE_LEVEL (ignored)
-        case 9: case 30: case 31: // system / core assets / save directory
-            *(const char**)data=sysdir; return true;
-        case 10: pixel_format=*(int*)data; return true; // SET_PIXEL_FORMAT
-        case 11: return true; // SET_INPUT_DESCRIPTORS (ignored)
+            if(m && m->msg) flog("[core msg] %s",m->msg); return true; } // SET_MESSAGE
+        case 7: flog("core requested shutdown"); return true;
+        case 8: return true; // SET_PERFORMANCE_LEVEL
+        case 9: case 30: *(const char**)data=sysdir; return true; // system/core assets
+        case 31: *(const char**)data=savedir; return true; // save directory
+        case 10: pixel_format=*(int*)data; flog("pixel_format=%d",pixel_format); return true;
+        case 11: return true; // SET_INPUT_DESCRIPTORS
         case 14: { struct hw_render*hw=(struct hw_render*)data; // SET_HW_RENDER
+            flog("SET_HW_RENDER type=%u ver=%u.%u depth=%d stencil=%d bottom_left=%d cache=%d",
+                hw->context_type,hw->version_major,hw->version_minor,
+                hw->depth,hw->stencil,hw->bottom_left_origin,hw->cache_context);
+            // 2=OPENGLES2 4=OPENGLES3 5=OPENGLES_VERSION; desktop GL (1/3)
+            // and Vulkan (6) cannot be provided by this frontend.
             if(hw->context_type!=4 && hw->context_type!=5 && hw->context_type!=2){
-                LOG("unsupported HW context %u",hw->context_type); return false; }
+                flog("unsupported HW context %u -> refusing (core should fall back)",hw->context_type);
+                snprintf(last_error,sizeof last_error,"core wants HW context %u (not GLES)",hw->context_type);
+                return false; }
+            egl_ctx_version = hw->context_type==2 ? 2 :
+                (hw->version_major>=3 ? (int)hw->version_major : 3);
             hw_bottom_left=hw->bottom_left_origin;
+            hw_context_reset=hw->context_reset;
+            hw_context_destroy=hw->context_destroy;
             hw->get_current_framebuffer=hw_get_fb;
             hw->get_proc_address=hw_get_proc;
             if(!egl_make_current()) return false;
             hw_ensure_fbo();
-            if(hw->context_reset) hw->context_reset();
+            GLenum st=glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            flog("hw FBO status=0x%x",st);
+            glBindFramebuffer(GL_FRAMEBUFFER,0);
+            hw_active=true;
+            if(hw_context_reset){ flog("calling context_reset"); hw_context_reset(); flog("context_reset done"); }
             return true; }
         case 15: { struct variable*v=(struct variable*)data; // GET_VARIABLE
-            v->value=core_option(v->key); return v->value!=NULL; }
-        case 16: return true; // SET_VARIABLES (we answer via GET_VARIABLE)
+            v->value=core_option(v->key); return true; }
+        case 16: return true; // SET_VARIABLES
         case 17: *(bool*)data=false; return true; // GET_VARIABLE_UPDATE
-        case 18: return true; // SET_SUPPORT_NO_GAME (ignored)
-        case 24: *(uint64_t*)data=(1ULL<<1)|(1ULL<<5); return true; // input caps: joypad+analog
-        case 27: ((struct log_iface*)data)->log=(void*)core_log; return true;
-        case 32: return true; // SET_SYSTEM_AV_INFO (ignored)
-        case 35: return true; // SET_CONTROLLER_INFO (ignored)
-        case 37: return true; // SET_GEOMETRY (ignored, video_cb gets real size)
+        case 18: return true; // SET_SUPPORT_NO_GAME
+        case 24: *(uint64_t*)data=(1ULL<<1)|(1ULL<<5); return true; // input caps
+        case 27: ((struct log_iface*)data)->log=(void*)core_log; return true; // GET_LOG_INTERFACE
+        case 32: return true; // SET_SYSTEM_AV_INFO
+        case 35: return true; // SET_CONTROLLER_INFO
+        case 37: return true; // SET_GEOMETRY
         case 38: *(const char**)data="Frozi"; return true; // GET_USERNAME
-        case 39: *(unsigned*)data=0; return true; // GET_LANGUAGE (English)
-        case 42: return true; // SET_SUPPORT_ACHIEVEMENTS (ignored)
-        case 44: return true; // SET_SERIALIZATION_QUIRKS (core writes quirks)
-        case 45: return true; // SET_HW_SHARED_CONTEXT (ignored)
-        case 48: *(int*)data=1|2; return true; // GET_AUDIO_VIDEO_ENABLE
-        case 50: *(bool*)data=false; return true; // GET_FASTFORWARDING
-        case 51: *(float*)data=60.0f; return true; // GET_TARGET_REFRESH_RATE
-        case 53: *(unsigned*)data=0; return true; // core options version 0 -> GET_VARIABLE
-        case 57: *(unsigned*)data=4; return true; // GET_PREFERRED_HW_RENDER: GLES3
-        case 62: *(unsigned*)data=1; return true; // GET_INPUT_MAX_USERS
-        case 64: return true; // SET_MINIMUM_AUDIO_LATENCY (ignored)
-        default: return false; // everything else: not implemented, say so
+        case 39: *(unsigned*)data=0; return true; // GET_LANGUAGE
+        case 44: return true; // SET_SERIALIZATION_QUIRKS (do not touch data)
+        case 52: *(unsigned*)data=0; return true; // GET_CORE_OPTIONS_VERSION -> v0/GET_VARIABLE
+        case 53: case 54: case 55: return true; // SET_CORE_OPTIONS(_INTL/_DISPLAY): ignore, never write
+        case 56: *(unsigned*)data=4; return true; // GET_PREFERRED_HW_RENDER: OPENGLES3
+        case 60: { struct { const char*msg; unsigned duration; unsigned prio;
+                unsigned level; unsigned target; unsigned type; int8_t progress; } *m=data;
+            if(m && m->msg) flog("[core msg ext] %s",m->msg); return true; } // SET_MESSAGE_EXT
+        case 61: *(unsigned*)data=1; return true; // GET_INPUT_MAX_USERS
+        case 62: return true; // SET_AUDIO_BUFFER_STATUS_CALLBACK: ignore, never write
+        case 63: return true; // SET_MINIMUM_AUDIO_LATENCY
+        case 70: return true; // SET_VARIABLE (core writing an option)
+        case 74: *(bool*)data=true; return true; // GET_JIT_CAPABLE
+        case 0x10000|36: return false; // SET_MEMORY_MAPS: not implemented
+        case 0x10000|40: return false; // GET_CURRENT_SOFTWARE_FRAMEBUFFER
+        case 0x10000|42: return true; // SET_SUPPORT_ACHIEVEMENTS
+        case 0x10000|44: return true; // SET_HW_SHARED_CONTEXT
+        case 0x10000|47: *(int*)data=1|2; return true; // GET_AUDIO_VIDEO_ENABLE
+        case 0x10000|49: *(bool*)data=false; return true; // GET_FASTFORWARDING
+        case 0x10000|50: *(float*)data=60.0f; return true; // GET_TARGET_REFRESH_RATE
+        default: flog("env cmd %u unhandled -> false",cmd); return false;
     }
 }
 static void video_cb(const void*data,unsigned w,unsigned h,size_t pitch){
+    if(frames_run<5||(w!=(unsigned)fb_w||h!=(unsigned)fb_h))
+        flog("video_cb %ux%u pitch=%zu hw=%d fmt=%d",w,h,pitch,data==(const void*)-1,pixel_format);
     if(!w||!h) return;
     if((int)(w*h)>fb_cap){ free(fb); fb_cap=w*h; fb=malloc(fb_cap*4); }
     fb_w=w; fb_h=h;
@@ -247,6 +362,10 @@ static int16_t state_cb(unsigned port,unsigned device,unsigned index,unsigned id
     }
     return 0;
 }
+JNIEXPORT void JNICALL Java_de_frozican_n64tas_Native_nativeLog(JNIEnv*env,jobject thiz,jstring msg){
+    const char*m=(*env)->GetStringUTFChars(env,msg,NULL);
+    if(m){ flog("[app] %s",m); (*env)->ReleaseStringUTFChars(env,msg,m); }
+}
 JNIEXPORT jstring JNICALL Java_de_frozican_n64tas_Native_lastError(JNIEnv*env,jobject thiz){
     return (*env)->NewStringUTF(env,last_error);
 }
@@ -255,16 +374,28 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobjec
     const char*rp=(*env)->GetStringUTFChars(env,romPath,NULL);
     const char*dp=(*env)->GetStringUTFChars(env,dir,NULL);
     strncpy(sysdir,dp,sizeof sysdir-1); sysdir[sizeof sysdir-1]=0;
+    snprintf(savedir,sizeof savedir,"%s/save",sysdir);
+    mkdir(sysdir,0777); mkdir(savedir,0777);
     software_mode=(software==JNI_TRUE);
     last_error[0]=0;
-    if(!egl_make_current()) goto fail;
+    log_open();
+    flog("init core=%s rom=%s dir=%s software=%d",cp,rp,dp,(int)software_mode);
+    // v0.6: EGL is created ONLY if the core requests HW rendering
+    // (SET_HW_RENDER). Safe/software mode must work even if EGL pbuffer
+    // creation fails on this device -- v0.5 required EGL in both modes.
+    hw_active=false;
     // Clean unload/reinit so loading a second ROM cannot crash on stale state.
-    if(game_loaded && p_unload){ p_unload(); game_loaded=false; }
-    if(core_initialized && p_deinit){ p_deinit(); core_initialized=false; }
+    if(game_loaded && p_unload){ flog("unload previous game"); p_unload(); game_loaded=false; }
+    if(core_initialized && p_deinit){
+        if(hw_active && hw_context_destroy && egl_make_current()) hw_context_destroy();
+        flog("deinit previous core"); p_deinit(); core_initialized=false; }
     free(rom_buf); rom_buf=NULL;
     if(!core){
         core=dlopen(cp,RTLD_NOW|RTLD_LOCAL);
-        if(!core){ snprintf(last_error,sizeof last_error,"dlopen: %s",dlerror()); goto fail; }
+        if(!core){ flog("dlopen RTLD_NOW failed: %s (retry LAZY)",dlerror());
+            core=dlopen(cp,RTLD_LAZY|RTLD_LOCAL); }
+        if(!core){ snprintf(last_error,sizeof last_error,"dlopen: %s",dlerror()); flog("%s",last_error); goto fail; }
+        flog("core dlopen ok");
         p_set_env=dlsym(core,"retro_set_environment");
         p_set_video=dlsym(core,"retro_set_video_refresh");
         p_set_audio=dlsym(core,"retro_set_audio_sample");
@@ -284,7 +415,7 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobjec
     }
     p_set_env(env_cb); p_set_video(video_cb); p_set_audio(audio_cb);
     p_set_audio_batch(audio_batch_cb); p_set_poll(poll_cb); p_set_state(state_cb);
-    p_init(); core_initialized=true;
+    flog("retro_init..."); p_init(); core_initialized=true; flog("retro_init done");
     FILE*f=fopen(rp,"rb");
     if(!f){ snprintf(last_error,sizeof last_error,"cannot open ROM file"); goto fail; }
     fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
@@ -302,7 +433,9 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobjec
             h[0],h[1],h[2],h[3]); goto fail; }
     struct game_info gi={rp,rom_buf,(size_t)sz,NULL};
     audio_head=0; audio_len=0; frames_run=0;
+    flog("retro_load_game size=%ld hw_active=%d...",sz,(int)hw_active);
     bool ok=p_load(&gi);
+    flog("retro_load_game -> %d hw_active=%d",ok,(int)hw_active);
     if(!ok){ snprintf(last_error,sizeof last_error,
         "retro_load_game failed (try Safe/Software mode in the menu)"); goto fail; }
     game_loaded=true;
@@ -310,7 +443,7 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobjec
     (*env)->ReleaseStringUTFChars(env,corePath,cp);
     (*env)->ReleaseStringUTFChars(env,romPath,rp);
     (*env)->ReleaseStringUTFChars(env,dir,dp);
-    LOG("loaded %s (software=%d)",rp,(int)software_mode);
+    flog("loaded %s (software=%d hw=%d)",rp,(int)software_mode,(int)hw_active);
     return JNI_TRUE;
 fail:
     if(game_loaded && p_unload){ p_unload(); game_loaded=false; }
@@ -321,11 +454,15 @@ fail:
 }
 JNIEXPORT void JNICALL Java_de_frozican_n64tas_Native_runFrame(JNIEnv*env,jobject thiz,jint btn,jint sx,jint sy){
     buttons=btn; stick_x=sx; stick_y=sy;
-    if(!game_loaded || !egl_make_current()) return;
+    if(!game_loaded) return;
+    if(hw_active && !egl_make_current()) return;
+    if(frames_run<5) flog("retro_run frame %ld...",frames_run);
     if(p_run){ p_run(); frames_run++; }
+    if(frames_run<=5) flog("retro_run done, fb %dx%d",fb_w,fb_h);
 }
 JNIEXPORT void JNICALL Java_de_frozican_n64tas_Native_reset(JNIEnv*env,jobject thiz){
-    if(game_loaded && egl_make_current() && p_reset){ p_reset(); frames_run++; }
+    if(game_loaded && p_reset && (!hw_active || egl_make_current())){
+        flog("retro_reset"); p_reset(); frames_run++; }
 }
 JNIEXPORT jint JNICALL Java_de_frozican_n64tas_Native_audioRate(JNIEnv*env,jobject thiz){
     if(!p_av_info) return 44100;
@@ -356,14 +493,15 @@ JNIEXPORT jbyteArray JNICALL Java_de_frozican_n64tas_Native_serialize(JNIEnv*env
     // Never serialize before the first frame ran: Mupen64Plus-Next can
     // crash serialising a freshly loaded, never-run game (v0.3 bug).
     if(!game_loaded||frames_run<1){ snprintf(last_error,sizeof last_error,"serialize before first frame"); return NULL; }
-    if(!p_ser_size||!egl_make_current()) return NULL; size_t sz=p_ser_size(); if(!sz) return NULL;
+    if(!p_ser_size||(hw_active&&!egl_make_current())) return NULL;
+    size_t sz=p_ser_size(); flog("serialize size=%zu",sz); if(!sz) return NULL;
     void*buf=malloc(sz); if(!p_serialize(buf,sz)){free(buf);
         snprintf(last_error,sizeof last_error,"retro_serialize failed"); return NULL;}
     jbyteArray a=(*env)->NewByteArray(env,sz);
     (*env)->SetByteArrayRegion(env,a,0,sz,buf); free(buf); return a;
 }
 JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_unserialize(JNIEnv*env,jobject thiz,jbyteArray data){
-    if(!game_loaded||!p_unserialize||!data||!egl_make_current()) return JNI_FALSE;
+    if(!game_loaded||!p_unserialize||!data||(hw_active&&!egl_make_current())) return JNI_FALSE;
     jsize sz=(*env)->GetArrayLength(env,data);
     if(p_ser_size && (size_t)sz!=p_ser_size()){
         snprintf(last_error,sizeof last_error,"savestate size %d != core size %zu",sz,p_ser_size());

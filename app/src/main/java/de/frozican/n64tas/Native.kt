@@ -27,6 +27,7 @@ object Native {
     external fun audioRate(): Int
     external fun getAudio(): ShortArray
     external fun lastError(): String
+    external fun nativeLog(msg: String)
 }
 
 /** N64 buttons; bit i of a movie input = BUTTONS[i]. */

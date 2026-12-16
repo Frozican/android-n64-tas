@@ -2,6 +2,9 @@ package de.frozican.n64tas
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -36,8 +39,9 @@ class GameView(ctx: android.content.Context) : View(ctx) {
             paint.color = Color.WHITE; paint.textSize = 44f
             c.drawText(L.t("☰ Menü → ROM laden", "☰ Menu → Load ROM"), 40f, height / 2f, paint); return
         }
-        val scale = minOf(width.toFloat() / b.width, height.toFloat() / b.height)
-        val w = (b.width * scale).toInt(); val h = (b.height * scale).toInt()
+        // Always present 4:3 (angrylion may deliver 640x240 for a 320x240 game)
+        val scale = minOf(width.toFloat() / 4f, height.toFloat() / 3f)
+        val w = (4 * scale).toInt(); val h = (3 * scale).toInt()
         val x = (width - w) / 2; val y = (height - h) / 2
         c.drawBitmap(b, Rect(0, 0, b.width, b.height), Rect(x, y, x + w, y + h), paint)
     }
@@ -99,7 +103,13 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         L.lang = prefs.getString("lang", "de") ?: "de"
         soundOn = prefs.getBoolean("sound", true)
-        softwareMode = prefs.getBoolean("software", false)
+        // v0.6: Safe/software mode is the DEFAULT (angrylion+cxd4+cached
+        // interpreter, no EGL/dynarec). Hardware GLideN64 is opt-in.
+        if (!prefs.getBoolean("v06safeDefault", false)) {
+            prefs.edit().putBoolean("v06safeDefault", true)
+                .putBoolean("software", true).apply()
+        }
+        softwareMode = prefs.getBoolean("software", true)
         ramWatch = prefs.getBoolean("ram", true)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(18, 18, 24))
@@ -309,6 +319,7 @@ class MainActivity : Activity() {
         panel.addView(menuItem(L.t("Piano Roll Zoom +", "Piano roll zoom +")) { piano.zoom(1.3f) })
         panel.addView(menuItem(L.t("Piano Roll Zoom −", "Piano roll zoom −")) { piano.zoom(1 / 1.3f) })
         panel.addView(menuHeader("INFO"))
+        panel.addView(menuItem(L.t("📋 Log teilen/kopieren", "📋 Share/copy log")) { shareLog() })
         panel.addView(menuItem(L.t("❓ Hilfe", "❓ Help")) { help() })
         panel.addView(menuItem(L.t("ℹ Über", "ℹ About")) { about() })
         return LinearLayout(this).apply {
@@ -317,7 +328,24 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.5.0").setMessage(
+    private fun logText(): String {
+        val f = File(filesDir, "n64tas.log")
+        return if (f.exists()) f.readText().takeLast(60000)
+            else L.t("Kein Log (noch keine ROM geladen)", "No log yet (no ROM loaded)")
+    }
+    private fun shareLog() {
+        val text = logText()
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("n64tas log", text))
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "N64 TAS log")
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        runCatching { startActivity(Intent.createChooser(send, "Log")) }
+            .onFailure { toast(L.t("Log in Zwischenablage kopiert", "Log copied to clipboard")) }
+    }
+    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.6.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .m64 Import/Export, Video-Export (MP4).\nCore: Mupen64Plus-Next GLES3 (libretro).\n" +
@@ -446,6 +474,7 @@ class MainActivity : Activity() {
     private fun romError(title: String, msg: String) {
         AlertDialog.Builder(this).setTitle(title).setMessage(msg)
             .setPositiveButton("OK", null)
+            .setNegativeButton(L.t("📋 Log kopieren", "📋 Copy log")) { _, _ -> shareLog() }
             .setNeutralButton(L.t("🛡 Safe-Modus an", "🛡 Enable safe mode")) { _, _ ->
                 if (!softwareMode) {
                     softwareMode = true
@@ -486,16 +515,28 @@ class MainActivity : Activity() {
         val z64 = File(filesDir, "rom.z64")
         if (file.absolutePath != z64.absolutePath) z64.writeBytes(normalized)
         currentRomFile = z64; currentRomName = name
-        if (Native.init(corePath(), z64.absolutePath, filesDir.absolutePath, softwareMode)) {
+        File(filesDir, "save").mkdirs()
+        var ok = Native.init(corePath(), z64.absolutePath, filesDir.absolutePath, softwareMode)
+        if (!ok && !softwareMode) {
+            // Hardware mode failed: retry once in safe/software mode.
+            Native.nativeLog("HW init failed (${Native.lastError()}), auto-retry safe mode")
+            softwareMode = true
+            getSharedPreferences("settings", MODE_PRIVATE).edit()
+                .putBoolean("software", true).apply()
+            ok = Native.init(corePath(), z64.absolutePath, filesDir.absolutePath, true)
+            if (ok) toast(L.t("Safe-Modus automatisch aktiviert", "Safe mode auto-enabled"))
+        }
+        if (ok) {
             romLoaded = true; movie.romName = name; frame = 0
             snapshots.clear()
-            // Run first frames BEFORE any serialize (v0.3 crashed serialising
-            // a never-run game), then reset to a clean frame 0 and snapshot it.
+            // v0.6: NO serialize/unserialize during load. A Mupen64Plus-Next
+            // state is ~16.8 MB and serialising right after load was a
+            // crash/OOM suspect. Run 2 frames, reset to clean frame 0,
+            // show one preview frame; seekTo(0) resets again.
             Native.runFrame(0, 0, 0); Native.runFrame(0, 0, 0)
             Native.reset()
-            snapshotAt(0)
             Native.runFrame(movie.buttons(0), movie.stickX(0), movie.stickY(0))
-            snapshots[0]?.let { Native.unserialize(it) }
+            Native.nativeLog("load ok, preview frame shown, frame=0")
             audioTrack?.release(); audioTrack = null; audioRate = 0; discardAudio()
             toast(L.t("ROM geladen: $name", "ROM loaded: $name")); refresh()
         } else {
@@ -508,8 +549,8 @@ class MainActivity : Activity() {
     }
     private fun snapshotAt(f: Int) {
         Native.serialize()?.let { snapshots[f] = it }
-        // cap: Mupen64Plus-Next state ~0.8 MB each
-        while (snapshots.size > 24) snapshots.remove(snapshots.keys.firstOrNull { it != 0 } ?: break)
+        // Mupen64Plus-Next state is ~16.8 MB! Keep at most 3 (~50 MB).
+        while (snapshots.size > 3) snapshots.remove(snapshots.keys.first())
     }
     /** Stick pad moved: value persists and is recorded into the piano roll.
      * While paused it edits the current frame's SX/SY immediately; during
@@ -533,20 +574,18 @@ class MainActivity : Activity() {
     }
     private fun stepFrame() {
         if (!romLoaded) return
-        if (frame % 120 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
+        if (frame > 0 && frame % 600 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
         if (recordMode) movie.set(frame, Movie.pack(liveButtons, liveStickX, liveStickY))
         Native.runFrame(movie.buttons(frame), movie.stickX(frame), movie.stickY(frame))
         frame++
     }
     private fun seekTo(target: Int) {
         if (!romLoaded) return
-        val base = snapshots.keys.lastOrNull { it <= target } ?: 0
-        val state = snapshots[base]
-        if (state != null) Native.unserialize(state)
-        else if (base == 0) { Native.reset(); snapshotAt(0) }
-        frame = base
+        val base = snapshots.keys.lastOrNull { it <= target }
+        if (base != null) { Native.unserialize(snapshots[base]!!); frame = base }
+        else { Native.reset(); frame = 0 }
         while (frame < target) {
-            if (frame % 120 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
+            if (frame > 0 && frame % 600 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
             Native.runFrame(movie.buttons(frame), movie.stickX(frame), movie.stickY(frame)); frame++
         }
         discardAudio(); flushAudio()
@@ -694,7 +733,7 @@ class MainActivity : Activity() {
         Thread {
             var ok = false; var error: String? = null
             try {
-                snapshots[0]?.let { Native.unserialize(it) }
+                Native.reset()
                 discardAudio()
                 ok = exporter.export()
                 if (ok) contentResolver.openOutputStream(uri)!!.use { out ->
