@@ -103,8 +103,9 @@ class VideoExporter(
             val resampler = Resampler(srcRate, AUDIO_RATE)
             for (f in 0 until total) {
                 if (cancelled.get()) return false
-                Native.runFrame(movie.buttons(f), movie.stickX(f), movie.stickY(f))
-                val (sw, sh, pixels) = Native.frameSnapshot()
+                val batch = Native.runFrames(intArrayOf(movie.get(f)), false)
+                    ?: return false
+                val sw = batch.w; val sh = batch.h; val pixels = batch.pixels
                 val yuv = argbToI420(pixels, sw, sh)
                 // queue video
                 val vIdx = vCodec.dequeueInputBuffer(10_000)
@@ -115,7 +116,7 @@ class VideoExporter(
                         f * 1_000_000L / FPS, 0)
                 }
                 // queue audio (resampled to 44.1 kHz)
-                val pcm = resampler.process(Native.getAudio())
+                val pcm = resampler.process(batch.audio)
                 if (pcm.isNotEmpty()) {
                     var off = 0
                     while (off < pcm.size) {

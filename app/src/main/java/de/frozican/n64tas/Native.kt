@@ -31,6 +31,7 @@ object NativeLocal {
     external fun reset()
     external fun frameInfo(): IntArray
     external fun getFrame(): IntArray
+    external fun getFrameScaled(): IntArray
     external fun serialize(): ByteArray?
     external fun unserialize(data: ByteArray): Boolean
     external fun readRam(addr: Int, len: Int): ByteArray?
@@ -264,6 +265,66 @@ object Native {
         transact(CoreProto.RUN_FRAME, { p ->
             p.writeInt(buttons); p.writeInt(stickX); p.writeInt(stickY)
         }, { it.readInt() })
+    }
+
+    data class BatchResult(val w: Int, val h: Int, val pixels: IntArray,
+        val audio: ShortArray, val ram: ByteArray?, val ramSize: Int)
+
+    /** Run a batch of packed movie inputs in ONE Binder transaction and
+     * get frame+audio (+optional RAM watch) back in the same reply. */
+    fun runFrames(packed: IntArray, wantRam: Boolean): BatchResult? {
+        if (local) {
+            for (v in packed) NativeLocal.runFrame(v and 0x3FFF,
+                ((v shr 14) and 0xFF) - 128, ((v shr 22) and 0xFF) - 128)
+            val scaled = NativeLocal.getFrameScaled()
+            return BatchResult(scaled.getOrElse(0) { 0 }, scaled.getOrElse(1) { 0 },
+                if (scaled.size > 2) scaled.copyOfRange(2, scaled.size) else IntArray(0),
+                NativeLocal.getAudio(),
+                if (wantRam) NativeLocal.readRam(0, 16) else null,
+                NativeLocal.ramSize())
+        }
+        var result: BatchResult? = null
+        val sent = transact(CoreProto.RUN_FRAMES, { p ->
+            p.writeIntArray(packed); p.writeInt(if (wantRam) 1 else 0)
+        }, { r ->
+            val w = r.readInt(); val h = r.readInt()
+            val px = r.createIntArray() ?: IntArray(0)
+            val bytes = r.createByteArray() ?: ByteArray(0)
+            val audio = ShortArray(bytes.size / 2) { i ->
+                ((bytes[i * 2].toInt() and 0xFF) or (bytes[i * 2 + 1].toInt() shl 8)).toShort()
+            }
+            val ramSize = r.readInt()
+            val ram = if (r.readInt() != 0) r.createByteArray() else null
+            result = BatchResult(w, h, px, audio, ram, ramSize)
+        })
+        if (sent) cachedFrame = result?.let { Triple(it.w, it.h, it.pixels) }
+        return if (sent) result else null
+    }
+
+    /** Serialize straight to a file in the core process; the UI keeps only
+     * the path (state is ~16.8 MB — never copy it through Binder/memory). */
+    fun serializeToFile(path: String): Boolean {
+        if (local) {
+            val bytes = NativeLocal.serialize() ?: return false
+            return runCatching { File(path).writeBytes(bytes); true }.getOrDefault(false)
+        }
+        var ok = false
+        val sent = transact(CoreProto.SERIALIZE_TO, { it.writeString(path) }, { r ->
+            ok = r.readInt() != 0; lastErrorCache = r.readString() ?: ""
+        })
+        return sent && ok
+    }
+
+    fun unserializeFromFile(path: String): Boolean {
+        if (local) {
+            val bytes = runCatching { File(path).readBytes() }.getOrNull() ?: return false
+            return NativeLocal.unserialize(bytes)
+        }
+        var ok = false
+        val sent = transact(CoreProto.UNSERIALIZE_FROM, { it.writeString(path) }, { r ->
+            ok = r.readInt() != 0; lastErrorCache = r.readString() ?: ""
+        })
+        return sent && ok
     }
 
     fun reset() {

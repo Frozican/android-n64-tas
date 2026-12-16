@@ -135,17 +135,17 @@ static void log_open(void){
     // :core died in onCreate before any ROM load, and BIND_AUTO_CREATE
     // restarted it forever. Never use raw syscall numbers; gettid()
     // is a plain bionic wrapper.
-    flog("=== N64 TAS v0.10 core log, pid=%d tid=%d log_fd=%d path=%s ===",
+    flog("=== N64 TAS v0.11 core log, pid=%d tid=%d log_fd=%d path=%s ===",
         (int)getpid(),(int)gettid(),log_fd,path);
     if(log_fd<0) __android_log_print(ANDROID_LOG_ERROR,"n64tas","cannot open log %s",path);
 }
 static bool core_initialized=false, game_loaded=false, software_mode=false;
 static bool core_is_parallel=false;
-static bool audio_enabled=true; // v0.7: false in safe mode (no audio initially)
+static bool audio_enabled=true; // v0.11: audio in both modes (HW default, safe fallback)
 static long frames_run=0;
 static void *rom_buf=NULL;
-#define HW_W 640
-#define HW_H 480
+#define HW_W 320
+#define HW_H 240
 static EGLDisplay egl_dpy=EGL_NO_DISPLAY;
 static EGLContext egl_ctx=EGL_NO_CONTEXT;
 static EGLSurface egl_surf=EGL_NO_SURFACE;
@@ -264,22 +264,22 @@ static const char* core_option(const char*key){
     if(core_is_parallel){
         if(!strcmp(key,"parallel-n64-gfxplugin")) v=software_mode?"angrylion":"gliden64";
         else if(!strcmp(key,"parallel-n64-rspplugin")) v=software_mode?"cxd4":"hle";
-        else if(!strcmp(key,"parallel-n64-cpucore")) v=software_mode?"pure_interpreter":"dynamic_recompiler";
+        else if(!strcmp(key,"parallel-n64-cpucore")) v=software_mode?"cached_interpreter":"dynamic_recompiler";
         else if(!strcmp(key,"parallel-n64-screensize")) v="320x240";
-        else if(!strcmp(key,"parallel-n64-angrylion-multithread")) v="1";
-        else if(!strcmp(key,"parallel-n64-angrylion-sync")) v="High";
+        else if(!strcmp(key,"parallel-n64-angrylion-multithread")) v="all threads";
+        else if(!strcmp(key,"parallel-n64-angrylion-sync")) v="Low";
         else if(!strcmp(key,"parallel-n64-pak1")) v="none";
         else if(!strcmp(key,"parallel-n64-pak2")) v="none";
         else if(!strcmp(key,"parallel-n64-pak3")) v="none";
         else if(!strcmp(key,"parallel-n64-pak4")) v="none";
         else if(!strcmp(key,"parallel-n64-astick-deadzone")) v="0";
         else if(!strcmp(key,"parallel-n64-astick-sensitivity")) v="100";
-        flog("option %s = %s",key,v?v:"(core default)");
+        if(frames_run<2) flog("option %s = %s",key,v?v:"(core default)"); // no fsync logging in hot path
         return v;
     }
     if(!strcmp(key,"mupen64plus-rdp-plugin")) v=software_mode?"angrylion":"gliden64";
     else if(!strcmp(key,"mupen64plus-rsp-plugin")) v=software_mode?"cxd4":"hle";
-    else if(!strcmp(key,"mupen64plus-cpucore")) v=software_mode?"pure_interpreter":"dynamic_recompiler"; // v0.7: safest, no dynarec/cached interp in safe mode
+    else if(!strcmp(key,"mupen64plus-cpucore")) v=software_mode?"cached_interpreter":"dynamic_recompiler"; // v0.11: HW dynarec default; safe=cached interp (pure was slideshow)
     else if(!strcmp(key,"mupen64plus-43screensize")) v="320x240";
     else if(!strcmp(key,"mupen64plus-169screensize")) v="640x360";
     else if(!strcmp(key,"mupen64plus-EnableFBEmulation")) v="True";
@@ -288,20 +288,20 @@ static const char* core_option(const char*key){
     else if(!strcmp(key,"mupen64plus-EnableCopyColorFromRDRAM")) v="False";
     else if(!strcmp(key,"mupen64plus-EnableNativeResTexrects")) v="Disabled";
     else if(!strcmp(key,"mupen64plus-ThreadedRenderer")) v="False";
-    else if(!strcmp(key,"mupen64plus-CountPerOp")) v="1";
+    // CountPerOp: use ROM-database default (forcing 1 burned CPU)
     else if(!strcmp(key,"mupen64plus-CountPerScanline")) v="0";
     else if(!strcmp(key,"mupen64plus-EnableNativeResFactor")) v="1";
     else if(!strcmp(key,"mupen64plus-Framerate")) v="Original";
     else if(!strcmp(key,"mupen64plus-astick-deadzone")) v="0";
     else if(!strcmp(key,"mupen64plus-astick-sensitivity")) v="100";
-    else if(!strcmp(key,"mupen64plus-angrylion-multithread")) v=software_mode?"1":"all threads"; // v0.7: single thread in safe mode
-    else if(!strcmp(key,"mupen64plus-angrylion-sync")) v=software_mode?"High":"Low";
+    else if(!strcmp(key,"mupen64plus-angrylion-multithread")) v="all threads";
+    else if(!strcmp(key,"mupen64plus-angrylion-sync")) v="Low";
     else if(!strcmp(key,"mupen64plus-angrylion-overscan")) v="enabled";
-    else if(!strcmp(key,"mupen64plus-pak1")) v=software_mode?"none":"memory"; // v0.7: no pak file IO in safe mode
+    else if(!strcmp(key,"mupen64plus-pak1")) v="memory";
     else if(!strcmp(key,"mupen64plus-pak2")) v="none";
     else if(!strcmp(key,"mupen64plus-pak3")) v="none";
     else if(!strcmp(key,"mupen64plus-pak4")) v="none";
-    flog("option %s = %s",key,v?v:"(core default)");
+    if(frames_run<2) flog("option %s = %s",key,v?v:"(core default)"); // no fsync logging in hot path
     return v;
 }
 // Environment callback with CORRECT libretro command numbers (v0.5 had
@@ -311,7 +311,9 @@ static const char* core_option(const char*key){
 // Never write into SET_* structs; only fill GET_* outputs.
 static ctx_reset_fn hw_context_reset=NULL, hw_context_destroy=NULL;
 static bool env_cb(unsigned cmd, void *data){
-    flog("env_cb cmd=%u data=%p",cmd,data);
+    // v0.11: cores call env_cb per frame (variable-update/audio-video);
+    // flog() fsyncs, so logging every call was a slideshow by itself.
+    static int env_logs=0; if(env_logs++<200) flog("env_cb cmd=%u data=%p",cmd,data);
     switch(cmd){
         case 1: return true; // SET_ROTATION
         case 2: *(bool*)data=false; return true; // GET_OVERSCAN
@@ -468,7 +470,7 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_NativeLocal_init(JNIEnv*env,j
     snprintf(savedir,sizeof savedir,"%s/save",sysdir);
     mkdir(sysdir,0777); mkdir(savedir,0777);
     software_mode=(software==JNI_TRUE);
-    audio_enabled=!software_mode;
+    audio_enabled=true;
     last_error[0]=0;
     log_open();
     core_is_parallel = strstr(cp,"parallel")!=NULL;
@@ -613,6 +615,19 @@ JNIEXPORT jintArray JNICALL Java_de_frozican_n64tas_NativeLocal_getFrame(JNIEnv*
     if(!fb) return (*env)->NewIntArray(env,0);
     jintArray a=(*env)->NewIntArray(env,fb_w*fb_h);
     (*env)->SetIntArrayRegion(env,a,0,fb_w*fb_h,(jint*)fb); return a;
+}
+// Scaled frame in one JNI copy: [w,h,pixels...], <=320x240. Avoids copying
+// a full 640x480 IntArray through JNI+Binder then downscaling in Kotlin.
+JNIEXPORT jintArray JNICALL Java_de_frozican_n64tas_NativeLocal_getFrameScaled(JNIEnv*env,jobject thiz){
+    if(!fb||fb_w<=0||fb_h<=0) return (*env)->NewIntArray(env,2);
+    int stepx=fb_w>320?2:1, stepy=fb_h>240?2:1;
+    int ow=(fb_w+stepx-1)/stepx, oh=(fb_h+stepy-1)/stepy;
+    jintArray a=(*env)->NewIntArray(env,2+ow*oh);
+    jint hdr[2]={ow,oh}; (*env)->SetIntArrayRegion(env,a,0,2,hdr);
+    if(stepx==1&&stepy==1){ (*env)->SetIntArrayRegion(env,a,2,ow*oh,(jint*)fb); return a; }
+    jint*out=malloc((size_t)ow*oh*4); int i=0;
+    for(int y=0;y<oh;y++) for(int x=0;x<ow;x++) out[i++]=(jint)fb[(y*stepy)*fb_w+x*stepx];
+    (*env)->SetIntArrayRegion(env,a,2,ow*oh,out); free(out); return a;
 }
 JNIEXPORT jbyteArray JNICALL Java_de_frozican_n64tas_NativeLocal_serialize(JNIEnv*env,jobject thiz){
     // Never serialize before the first frame ran: Mupen64Plus-Next can

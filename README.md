@@ -5,7 +5,7 @@ frame, edit inputs (buttons + analog stick) in a piano roll, and save
 your movie. Sister project of
 [android-snes-tas](https://github.com/Frozican/android-snes-tas).
 
-## Features (v0.10)
+## Features (v0.11)
 - Load a ROM via file picker (your own `.n64`/`.z64`/`.v64`, copied internally).
   Byte order is detected from the ROM magic (not the extension — a `.n64`
   file can contain v64 data) and normalised to z64 before loading
@@ -16,12 +16,13 @@ your movie. Sister project of
 - **Core runs in its own process (`:core`)** since v0.7: a native crash
   during ROM load kills only the core process, the app stays open and
   shows the log in a dialog (copy/share) instead of closing silently
-- **Safe/software mode is the default** (☰ menu to switch): Angrylion
-  software RDP (single-threaded) + cxd4 RSP + **pure interpreter**, no
-  EGL/GLES, no dynarec, **no core audio**, no controller pak — the safest
-  possible configuration for loading; it is slower and silent, hardware
-  GLideN64 mode (opt-in) has sound and full speed. If hardware mode fails
-  or crashes, the app auto-retries in safe mode
+- **Hardware mode is the default** (v0.11): GLideN64 + dynarec + HLE RSP
+  + audio at 320×240, with batched core transactions (one Binder call per
+  tick for run+frame+audio+RAM), background playback thread, throttled
+  piano-roll redraw and an fps counter in the info line. Safe/software
+  mode (Angrylion multi-threaded + cxd4 + cached interpreter) is only the
+  automatic fallback if HW init/load fails or the core dies, and can be
+  forced in the ☰ menu
 - **Crash-proof log** (☰ → 📋 Share/copy log): every line is flushed and
   fsynced to `n64tas.log`, a native signal handler records the fatal
   signal, and a durable load marker makes the next app start show the log
@@ -32,7 +33,7 @@ your movie. Sister project of
   frame) and PLAYBACK mode (plays the movie back; Play never
   overwrites inputs). Stick-pad values are written into the SX/SY
   piano-roll columns automatically, persist when you let go
-  (double-tap the pad to center), and moving the pad while paused
+  (◎ button next to the pad centers it), and moving the pad while paused
   edits the current frame's SX/SY — no manual per-frame slider work
 - **Piano roll** (vertical, portrait): columns = 14 buttons
   (A B Z Start L R C↑ C↓ C← C→ D↑ D↓ D← D→) plus stick X/Y columns
@@ -41,7 +42,7 @@ your movie. Sister project of
   tap a frame number to seek, drag the header/numbers to scroll,
   zoom +/−, playhead follows playback
 - Savestates: 4 slots (state + frame + movie), plus automatic
-  snapshots every 120 frames for seek/rewind
+  snapshots every 1800 frames (state files, not UI memory) for seek/rewind
 - Input display (buttons + stick) + RAM watch (RDRAM size + first
   16 bytes as hex)
 - Save/load movies as JSON

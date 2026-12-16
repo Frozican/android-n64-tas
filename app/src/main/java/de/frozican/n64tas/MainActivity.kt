@@ -62,7 +62,7 @@ class MainActivity : Activity() {
     private var speedIdx = 2
     private val speeds = doubleArrayOf(0.25, 0.5, 1.0, 2.0, 4.0)
     private var slot = 1
-    private val snapshots = sortedMapOf<Int, ByteArray>() // frame -> state BEFORE that frame
+    private val snapshots = sortedMapOf<Int, String>() // frame -> state file path (state ~16.8 MB, never in UI memory)
     private val handler = Handler(Looper.getMainLooper())
     private var accumulator = 0.0
     private var lastTick = 0L
@@ -87,18 +87,58 @@ class MainActivity : Activity() {
     @Volatile private var loading = false
     private var crashDialogShown = false
 
-    private val tick = object : Runnable {
-        override fun run() {
-            if (!playing) return
+    @Volatile private var playThread: Thread? = null
+    @Volatile private var fpsEma = 0.0
+    private var lastPianoDrawMs = 0L
+    private var lastRamMs = 0L
+    private var cachedRamText = ""
+
+    /**
+     * v0.11 playback loop on a background thread: ONE batched Binder
+     * transaction per tick (run N frames + frame + audio + RAM), UI only
+     * draws the result. Before: per frame on the UI thread runFrame +
+     * frameSnapshot + getAudio + ramSize + readRam (5 Binder round trips)
+     * + piano/stick/info redraw — a slideshow even before emulation cost.
+     */
+    private fun playLoop() {
+        lastTick = 0; accumulator = 0.0
+        while (playing) {
             val now = System.nanoTime()
             if (lastTick != 0L) accumulator += (now - lastTick) / 1e9 * 60.0 * speeds[speedIdx]
             lastTick = now
             var n = accumulator.toInt(); accumulator -= n
-            if (n > 240) n = 240
-            repeat(n) { stepFrame() }
-            if (n > 0) { pumpAudio(); refresh() }
-            handler.postDelayed(this, 8)
+            if (n <= 0) { Thread.sleep(2); continue }
+            if (n > 120) { n = 120; accumulator = 0.0 } // drop backlog, stay realtime
+            // Split at snapshot boundary so a snapshot is the state BEFORE it.
+            if (frame > 0 && frame % SNAPSHOT_EVERY == 0 && !snapshots.containsKey(frame))
+                snapshotAt(frame)
+            val toBoundary = SNAPSHOT_EVERY - (frame % SNAPSHOT_EVERY)
+            if (n > toBoundary) { accumulator += (n - toBoundary); n = toBoundary }
+            val packed = IntArray(n)
+            for (i in 0 until n) {
+                val f = frame + i
+                if (recordMode) movie.set(f, Movie.pack(liveButtons, liveStickX, liveStickY))
+                packed[i] = movie.get(f)
+            }
+            val t0 = System.nanoTime()
+            val wantRam = ramWatch && System.currentTimeMillis() - lastRamMs > 500
+            val result = Native.runFrames(packed, wantRam)
+            if (result == null) { // core died; onCoreDied shows the log
+                playing = false
+                runOnUiThread { updateLabels() }
+                break
+            }
+            if (wantRam) lastRamMs = System.currentTimeMillis()
+            frame += n
+            val dt = (System.nanoTime() - t0) / 1e9
+            if (dt > 0) {
+                val fps = n / dt
+                fpsEma = if (fpsEma == 0.0) fps else fpsEma * 0.8 + fps * 0.2
+            }
+            pumpAudio(result.audio)
+            runOnUiThread { refreshLite(result) }
         }
+        playThread = null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -107,19 +147,23 @@ class MainActivity : Activity() {
         AppLog.installCrashHandler("ui")
         val prevCrash = AppLog.previousLoadCrash()
         if (prevCrash == null) AppLog.rotate() // keep crash log intact otherwise
-        AppLog.log("MainActivity onCreate v0.10 prevLoadCrash=$prevCrash")
+        AppLog.log("MainActivity onCreate v0.11 prevLoadCrash=$prevCrash")
         Native.onCoreDied = { runOnUiThread { onCoreDied() } }
         Native.bind(this) // core runs in :core process; bind early
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         L.lang = prefs.getString("lang", "de") ?: "de"
         soundOn = prefs.getBoolean("sound", true)
-        // v0.6: Safe/software mode is the DEFAULT (angrylion+cxd4+cached
-        // interpreter, no EGL/dynarec). Hardware GLideN64 is opt-in.
-        if (!prefs.getBoolean("v06safeDefault", false)) {
-            prefs.edit().putBoolean("v06safeDefault", true)
-                .putBoolean("software", true).apply()
+        // v0.11: Hardware mode (GLideN64 + dynarec + HLE RSP + audio) is
+        // the DEFAULT. Safe/software mode (angrylion + cached interpreter)
+        // was a slideshow as the default; it is now only the automatic
+        // fallback if HW init/load fails or the core dies, and can still
+        // be forced in the ☰ menu. One-time migration flips existing
+        // installs (which v0.6 forced into safe mode) back to HW.
+        if (!prefs.getBoolean("v11hwDefault", false)) {
+            prefs.edit().putBoolean("v11hwDefault", true)
+                .putBoolean("software", false).apply()
         }
-        softwareMode = prefs.getBoolean("software", true)
+        softwareMode = prefs.getBoolean("software", false)
         ramWatch = prefs.getBoolean("ram", true)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(18, 18, 24))
@@ -158,9 +202,19 @@ class MainActivity : Activity() {
             padBtn("B", 1), padBtn("A", 0), padBtn("Z", 2), padBtn("Sta", 3),
             padBtn("L", 4), padBtn("R", 5),
         ))
-        // live analog stick pad (drag = stick, position persists on release)
+        // live analog stick pad (drag = stick, position persists on
+        // release) + explicit ◎ center button next to it (double-tap
+        // centering was unreliable).
         stickPad = StickPadView(this).apply { onStick = { x, y -> onLiveStick(x, y) } }
-        root.addView(stickPad, LinearLayout.LayoutParams(-1, 220))
+        val stickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        stickRow.addView(stickPad, LinearLayout.LayoutParams(0, 220, 1f))
+        stickRow.addView(Button(this).apply {
+            text = "◎\nStick\n0,0"; textSize = 15f
+            setOnClickListener { stickPad.center() }
+        }, LinearLayout.LayoutParams(190, 220))
+        root.addView(stickRow)
         piano = PianoRollView(this).apply {
             movie = this@MainActivity.movie
             onEdit = { f ->
@@ -308,8 +362,8 @@ class MainActivity : Activity() {
             .also { soundItem = it })
         lateinit var softwareItem: Button
         fun softwareLabel() = L.t(
-            "🛡 Safe/Software-Modus: ${if (softwareMode) "AN" else "AUS"}",
-            "🛡 Safe/software mode: ${if (softwareMode) "ON" else "OFF"}")
+            "🛡 Safe/Software-Modus: ${if (softwareMode) "AN (langsam)" else "AUS (HW schnell)"}",
+            "🛡 Safe/software mode: ${if (softwareMode) "ON (slow)" else "OFF (HW fast)"}")
         panel.addView(menuItem(softwareLabel()) {
             softwareMode = !softwareMode
             prefs.edit().putBoolean("software", softwareMode).apply()
@@ -391,7 +445,7 @@ class MainActivity : Activity() {
         runCatching { startActivity(Intent.createChooser(send, "Log")) }
             .onFailure { toast(L.t("Log in Zwischenablage kopiert", "Log copied to clipboard")) }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.7.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.11.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .m64 Import/Export, Video-Export (MP4).\nCore: Mupen64Plus-Next GLES3 (libretro).\n" +
@@ -425,6 +479,13 @@ class MainActivity : Activity() {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
     }
+    private fun pumpAudio(samples: ShortArray) {
+        if (!soundOn || samples.isEmpty()) return
+        ensureAudio()
+        val t = audioTrack ?: return
+        if (t.playState != AudioTrack.PLAYSTATE_PLAYING) t.play()
+        t.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
+    }
     private fun pumpAudio() {
         val samples = Native.getAudio()
         if (!soundOn || samples.isEmpty()) return
@@ -450,7 +511,7 @@ class MainActivity : Activity() {
         .setTitle(L.t("N64 TAS Hilfe", "N64 TAS Help")).setMessage(
         L.t("1. ROM laden (deine eigene .n64/.z64/.v64).\n" +
         "2. REC: mit Gamepad-Buttons + Stick-Pad spielen, Inputs werden pro Frame aufgenommen. " +
-        "Stick-Werte landen automatisch in den SX/SY-Spalten der Piano Roll, bleiben beim Loslassen stehen (Doppeltipp = Mitte) " +
+        "Stick-Werte landen automatisch in den SX/SY-Spalten der Piano Roll, bleiben beim Loslassen stehen (◎-Button neben dem Pad = Mitte) " +
         "und lassen sich pausiert für den aktuellen Frame einstellen. " +
         "PLAYBACK: Movie-Inputs werden abgespielt.\n" +
         "3. Piano Roll (vertikal): Spalten = Buttons + Stick X/Y (SX/SY antippen = Wert -128..127 einstellen), Zeilen = Frames nach unten. " +
@@ -467,7 +528,7 @@ class MainActivity : Activity() {
         "Core: Mupen64Plus-Next GLES3 (libretro).",
         "1. Load a ROM (your own .n64/.z64/.v64).\n" +
         "2. REC: play with the gamepad buttons + stick pad, inputs are recorded per frame. " +
-        "Stick values are written into the SX/SY piano-roll columns automatically, persist on release (double-tap = center) " +
+        "Stick values are written into the SX/SY piano-roll columns automatically, persist on release (◎ button next to the pad = center) " +
         "and can be set for the current frame while paused. " +
         "PLAYBACK: movie inputs are played back.\n" +
         "3. Piano roll (vertical): columns = buttons + stick X/Y (tap SX/SY = set value -128..127), rows = frames going down. " +
@@ -575,9 +636,9 @@ class MainActivity : Activity() {
                     else -> {
                         AppLog.markLoadDone("ok rom=$name software=$softwareMode")
                         toast(L.t("ROM geladen: $name" +
-                            if (softwareMode) " (Safe-Modus: kein Ton, langsamer)" else "",
+                            if (softwareMode) " (Safe-Modus)" else " (HW-Modus)",
                             "ROM loaded: $name" +
-                            if (softwareMode) " (safe mode: no sound, slower)" else ""))
+                            if (softwareMode) " (safe mode)" else " (HW mode)"))
                         refresh()
                     }
                 }
@@ -607,21 +668,41 @@ class MainActivity : Activity() {
         currentRomFile = z64; currentRomName = name
         File(filesDir, "save").mkdirs()
         var ok = false
-        for (candidate in coreCandidates()) {
-            AppLog.log("trying core $candidate software=$softwareMode")
-            ok = Native.init(candidate, z64.absolutePath, filesDir.absolutePath, softwareMode)
-            if (!ok && !softwareMode) {
-                Native.nativeLog("HW init failed (${Native.lastError()}), auto-retry safe mode")
-                softwareMode = true
-                getSharedPreferences("settings", MODE_PRIVATE).edit()
-                    .putBoolean("software", true).apply()
-                ok = Native.init(candidate, z64.absolutePath, filesDir.absolutePath, true)
+        // HW first (fast); if HW init/load fails OR the core dies during
+        // the preview frames, auto-retry the same core in safe mode in a
+        // fresh :core process, then the fallback core. Safe mode stays a
+        // fallback, never the default (v0.11).
+        val modes = if (softwareMode) listOf(true) else listOf(false, true)
+        outer@ for (candidate in coreCandidates()) {
+            for (mode in modes) {
+                AppLog.log("trying core $candidate software=$mode")
+                if (Native.coreDied) Native.ensureLoadedAfterDeath()
+                ok = Native.init(candidate, z64.absolutePath, filesDir.absolutePath, mode)
+                if (ok) {
+                    // Preview: 2 frames, reset, frame 0. A HW crash here
+                    // must fall back to safe mode, not just show a dialog.
+                    Native.runFrames(intArrayOf(movie.get(0), movie.get(0)), false)
+                    Native.reset()
+                    Native.runFrames(intArrayOf(movie.get(0)), false)
+                    if (Native.coreDied) {
+                        AppLog.log("core died in preview candidate=$candidate software=$mode")
+                        ok = false
+                    }
+                }
+                if (ok) {
+                    if (mode != softwareMode) {
+                        softwareMode = mode
+                        getSharedPreferences("settings", MODE_PRIVATE).edit()
+                            .putBoolean("software", mode).apply()
+                        AppLog.log("auto-fallback: softwareMode=$mode")
+                    }
+                    AppLog.log("core OK: $candidate software=$mode")
+                    break@outer
+                }
+                val step = runCatching { File(filesDir, "last_step.txt").readText() }.getOrDefault("?")
+                AppLog.log("core FAILED/died: $candidate software=$mode died=${Native.coreDied} last_step=$step err=${Native.lastError()}")
+                if (Native.coreDied) Native.ensureLoadedAfterDeath()
             }
-            if (ok) { AppLog.log("core OK: $candidate"); break }
-            val step = runCatching { File(filesDir, "last_step.txt").readText() }.getOrDefault("?")
-            AppLog.log("core FAILED/died: $candidate died=${Native.coreDied} last_step=$step err=${Native.lastError()} -> next candidate")
-            // Fresh :core process for the next core (waits out backoff).
-            Native.ensureLoadedAfterDeath()
         }
         if (!ok) {
             return L.t("ROM laden fehlgeschlagen", "Failed to load ROM") to
@@ -630,26 +711,23 @@ class MainActivity : Activity() {
                     "Tip: enable Safe/software mode in the ☰ menu and load again. Log: ☰ → 📋 Share/copy log"))
         }
         romLoaded = true; movie.romName = name; frame = 0
-        snapshots.clear()
-        // NO serialize/unserialize during load (state ~16.8 MB). Run 2
-        // frames, reset to clean frame 0, show one preview frame. If the
-        // core dies here, Native.coreDied is set and loadRom shows the log.
-        Native.runFrame(0, 0, 0); Native.runFrame(0, 0, 0)
-        Native.reset()
-        Native.runFrame(movie.buttons(0), movie.stickX(0), movie.stickY(0))
-        if (Native.coreDied) {
-            romLoaded = false
-            return L.t("Core abgestürzt", "Core crashed") to (Native.loadError ?: "")
-        }
-        Native.nativeLog("load ok, preview frame shown, frame=0")
+        snapshots.clear(); fpsEma = 0.0; cachedRamText = ""
+        // Preview frames already ran inside the candidate loop above
+        // (so a HW death there could fall back to safe mode).
+        Native.nativeLog("load ok, preview frame shown, frame=0 software=$softwareMode")
         runOnUiThread { audioTrack?.release(); audioTrack = null; audioRate = 0 }
         discardAudio()
         return null
     }
     private fun snapshotAt(f: Int) {
-        Native.serialize()?.let { snapshots[f] = it }
-        // Mupen64Plus-Next state is ~16.8 MB! Keep at most 3 (~50 MB).
-        while (snapshots.size > 3) snapshots.remove(snapshots.keys.first())
+        // State is ~16.8 MB: core writes it to a file, UI keeps the path.
+        val path = File(filesDir, "snap-$f.state").absolutePath
+        if (Native.serializeToFile(path)) snapshots[f] = path
+        while (snapshots.size > 3) {
+            val k = snapshots.keys.first()
+            runCatching { File(snapshots[k]!!).delete() }
+            snapshots.remove(k)
+        }
     }
     /** Stick pad moved: value persists and is recorded into the piano roll.
      * While paused it edits the current frame's SX/SY immediately; during
@@ -664,7 +742,6 @@ class MainActivity : Activity() {
             autosave()
         }
         if (::piano.isInitialized) { piano.currentFrame = frame; piano.invalidate() }
-        if (romLoaded) refresh()
     }
     /** Show the current frame's stick values on the pad (seek/pause/edit). */
     private fun syncStickPad() {
@@ -673,19 +750,27 @@ class MainActivity : Activity() {
     }
     private fun stepFrame() {
         if (!romLoaded) return
-        if (frame > 0 && frame % 600 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
+        if (frame > 0 && frame % SNAPSHOT_EVERY == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
         if (recordMode) movie.set(frame, Movie.pack(liveButtons, liveStickX, liveStickY))
-        Native.runFrame(movie.buttons(frame), movie.stickX(frame), movie.stickY(frame))
+        val result = Native.runFrames(intArrayOf(movie.get(frame)), ramWatch)
         frame++
+        if (result != null) { pumpAudio(result.audio); refreshLite(result, forcePiano = true) }
     }
     private fun seekTo(target: Int) {
         if (!romLoaded) return
         val base = snapshots.keys.lastOrNull { it <= target }
-        if (base != null) { Native.unserialize(snapshots[base]!!); frame = base }
+        if (base != null && Native.unserializeFromFile(snapshots[base]!!)) frame = base
         else { Native.reset(); frame = 0 }
+        // Batched replay: chunks of 240 frames per Binder transaction
+        // (was one transaction per frame — seeking was a slideshow too).
         while (frame < target) {
-            if (frame > 0 && frame % 600 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
-            Native.runFrame(movie.buttons(frame), movie.stickX(frame), movie.stickY(frame)); frame++
+            if (frame > 0 && frame % SNAPSHOT_EVERY == 0 && !snapshots.containsKey(frame))
+                snapshotAt(frame)
+            val toBoundary = SNAPSHOT_EVERY - (frame % SNAPSHOT_EVERY)
+            val n = minOf(240, target - frame, toBoundary)
+            val packed = IntArray(n) { movie.get(frame + it) }
+            if (Native.runFrames(packed, false) == null) break
+            frame += n
         }
         discardAudio(); flushAudio()
         syncStickPad(); refresh()
@@ -700,7 +785,11 @@ class MainActivity : Activity() {
             toast(L.t("PLAYBACK: Inputs bleiben erhalten", "PLAYBACK: inputs are kept"))
         }
         playing = !playing; lastTick = 0; accumulator = 0.0
-        if (playing) handler.post(tick) else autosave()
+        if (playing) {
+            if (playThread == null) playThread = Thread { playLoop() }.apply {
+                isDaemon = true; name = "n64tas-play"; start()
+            }
+        } else autosave()
         updateLabels()
     }
     private fun pause() {
@@ -710,25 +799,46 @@ class MainActivity : Activity() {
     override fun onPause() { super.onPause(); pause() }
     override fun onDestroy() { audioTrack?.release(); audioTrack = null; super.onDestroy() }
 
+    /** Playback refresh from a batch result: no extra Binder calls.
+     * Piano roll redraws at ~10 fps while playing (full redraw per frame
+     * was pure UI cost); game view + info update every tick. */
+    private fun refreshLite(result: Native.BatchResult, forcePiano: Boolean = false) {
+        if (result.pixels.size == result.w * result.h && result.w > 0) {
+            val bmp = game.bitmap?.takeIf { it.width == result.w && it.height == result.h }
+                ?: Bitmap.createBitmap(result.w, result.h, Bitmap.Config.ARGB_8888)
+            bmp.setPixels(result.pixels, 0, result.w, 0, 0, result.w, result.h)
+            game.bitmap = bmp
+        }
+        if (result.ram != null) {
+            cachedRamText = "\nRDRAM ${result.ramSize / 1048576} MB  " +
+                result.ram.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+        }
+        val curBtn = if (recordMode) liveButtons else movie.buttons(frame)
+        val curSx = if (recordMode) liveStickX else movie.stickX(frame)
+        val curSy = if (recordMode) liveStickY else movie.stickY(frame)
+        val fpsText = if (playing && fpsEma > 0) "  ${fpsEma.toInt()} fps" else ""
+        info.text = "Frame $frame / ${movie.inputs.size}  " +
+            "${if (recordMode) "REC" else "PLAY"}  ${inputToString(curBtn)}  Stick($curSx,$curSy)$fpsText" +
+            if (ramWatch) cachedRamText else ""
+        piano.setCurrentFrameQuiet(frame)
+        val nowMs = System.currentTimeMillis()
+        if (forcePiano || !playing || nowMs - lastPianoDrawMs > 100) {
+            lastPianoDrawMs = nowMs; piano.invalidate()
+        }
+        if (!recordMode && ::stickPad.isInitialized)
+            stickPad.setPosition(movie.stickX(frame), movie.stickY(frame))
+        game.invalidate()
+    }
+
     private fun refresh() {
         if (romLoaded) {
             val (w, h, pixels) = Native.frameSnapshot()
-            if (pixels.size == w * h && w > 0) {
-                val bmp = game.bitmap?.takeIf { it.width == w && it.height == h }
-                    ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                bmp.setPixels(pixels, 0, w, 0, 0, w, h); game.bitmap = bmp
-            }
-            val curBtn = if (recordMode) liveButtons else movie.buttons(frame)
-            val curSx = if (recordMode) liveStickX else movie.stickX(frame)
-            val curSy = if (recordMode) liveStickY else movie.stickY(frame)
-            info.text = "Frame $frame / ${movie.inputs.size}  " +
-                "${if (recordMode) "REC" else "PLAY"}  ${inputToString(curBtn)}  Stick($curSx,$curSy)" +
-                if (ramWatch) "\nRDRAM ${Native.ramSize() / 1048576} MB  " +
-                    (Native.readRam(0, 16)?.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) } ?: "-") else ""
+            val ram = if (ramWatch) Native.readRam(0, 16) else null
+            refreshLite(Native.BatchResult(w, h, pixels, ShortArray(0),
+                ram, if (ramWatch) Native.ramSize() else 0), forcePiano = true)
+            return
         }
         piano.currentFrame = frame
-        if (!recordMode && ::stickPad.isInitialized)
-            stickPad.setPosition(movie.stickX(frame), movie.stickY(frame))
         game.invalidate(); piano.invalidate()
     }
 
@@ -897,5 +1007,6 @@ class MainActivity : Activity() {
         const val REQ_ROM = 1; const val REQ_MOVIE_LOAD = 2
         const val REQ_MOVIE_SAVE = 3; const val REQ_M64 = 4
         const val REQ_M64_LOAD = 5; const val REQ_VIDEO = 6
+        const val SNAPSHOT_EVERY = 1800 // frames; state ~16.8 MB, seek replays batched
     }
 }

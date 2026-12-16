@@ -23,6 +23,7 @@ object CoreProto {
     const val GET_AUDIO = 10
     const val LAST_ERROR = 11
     const val PING = 12
+    const val RUN_FRAMES = 13 // batch: packed inputs -> frame+audio+ram in ONE transaction
 }
 
 /**
@@ -45,7 +46,7 @@ class CoreService : Service() {
         AppLog.installCrashHandler("core")
         Native.local = true
         val ok = NativeLocal.ensureLoaded()
-        AppLog.log("CoreService onCreate v0.10 pid=${android.os.Process.myPid()} libtas loaded=$ok ${NativeLocal.loadError ?: ""}")
+        AppLog.log("CoreService onCreate v0.11 pid=${android.os.Process.myPid()} libtas loaded=$ok ${NativeLocal.loadError ?: ""}")
         // v0.9: native signal handler (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE only) + write()-log armed NOW, at service
         // start, long before any core dlopen (v0.7 armed it inside init
         // and no native line ever reached the log).
@@ -62,7 +63,7 @@ class CoreService : Service() {
                 reply?.writeString(CoreProto.DESCRIPTOR); return true
             }
             data.enforceInterface(CoreProto.DESCRIPTOR)
-            if (code !in CoreProto.INIT..CoreProto.PING)
+            if (code !in CoreProto.INIT..CoreProto.RUN_FRAMES)
                 return super.onTransact(code, data, reply, flags)
             synchronized(lock) {
                 // v0.10 ROOT CAUSE of the v0.9 "core PING failed:
@@ -94,23 +95,44 @@ class CoreService : Service() {
                     }
                     CoreProto.RESET -> { NativeLocal.reset(); reply?.writeInt(1) }
                     CoreProto.FRAME_SNAPSHOT -> {
-                        val info = NativeLocal.frameInfo()
-                        val w = info.getOrElse(0) { 0 }; val h = info.getOrElse(1) { 0 }
-                        val px = NativeLocal.getFrame()
-                        // Downscale to <=320x240: a 640x480 IntArray would
-                        // exceed the ~1 MB Binder transaction limit.
-                        val stepX = if (w > 320) 2 else 1
-                        val stepY = if (h > 240) 2 else 1
-                        val ow = if (w > 0) (w + stepX - 1) / stepX else 0
-                        val oh = if (h > 0) (h + stepY - 1) / stepY else 0
-                        val out = IntArray(ow * oh)
-                        if (px.size >= w * h) {
-                            var i = 0
-                            for (y in 0 until oh) for (x in 0 until ow)
-                                out[i++] = px[(y * stepY) * w + x * stepX]
+                        // Native scaled copy (<=320x240, Binder-safe).
+                        val scaled = NativeLocal.getFrameScaled()
+                        reply?.writeInt(scaled.getOrElse(0) { 0 })
+                        reply?.writeInt(scaled.getOrElse(1) { 0 })
+                        reply?.writeIntArray(
+                            if (scaled.size > 2) scaled.copyOfRange(2, scaled.size)
+                            else IntArray(0))
+                    }
+                    CoreProto.RUN_FRAMES -> {
+                        // v0.11: ONE Binder transaction per UI tick instead
+                        // of runFrame+snapshot+audio+ramSize+readRam per
+                        // frame (that round-trip chain was the slideshow).
+                        val packed = data.createIntArray() ?: IntArray(0)
+                        val wantRam = data.readInt() != 0
+                        for (v in packed) {
+                            NativeLocal.runFrame(v and 0x3FFF,
+                                ((v shr 14) and 0xFF) - 128,
+                                ((v shr 22) and 0xFF) - 128)
                         }
-                        reply?.writeInt(ow); reply?.writeInt(oh)
-                        reply?.writeIntArray(out)
+                        val scaled = NativeLocal.getFrameScaled()
+                        reply?.writeInt(scaled.getOrElse(0) { 0 })
+                        reply?.writeInt(scaled.getOrElse(1) { 0 })
+                        reply?.writeIntArray(
+                            if (scaled.size > 2) scaled.copyOfRange(2, scaled.size)
+                            else IntArray(0))
+                        val s = NativeLocal.getAudio()
+                        val bytes = ByteArray(s.size * 2)
+                        for (i in s.indices) {
+                            bytes[i * 2] = (s[i].toInt() and 0xFF).toByte()
+                            bytes[i * 2 + 1] = (s[i].toInt() shr 8 and 0xFF).toByte()
+                        }
+                        reply?.writeByteArray(bytes)
+                        reply?.writeInt(NativeLocal.ramSize())
+                        if (wantRam) {
+                            val ram = NativeLocal.readRam(0, 16)
+                            reply?.writeInt(if (ram != null) 1 else 0)
+                            if (ram != null) reply?.writeByteArray(ram) else Unit
+                        } else reply?.writeInt(0)
                     }
                     CoreProto.SERIALIZE_TO -> {
                         // ~16.8 MB state: via file, never via Binder.

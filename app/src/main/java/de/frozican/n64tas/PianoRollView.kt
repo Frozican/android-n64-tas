@@ -16,8 +16,13 @@ import kotlin.math.max
  */
 class PianoRollView(ctx: Context) : View(ctx) {
     var movie: Movie? = null
-    var currentFrame: Int = 0
-        set(v) { field = v; if (follow) ensureVisible(v); invalidate() }
+    private var cf = 0
+    var currentFrame: Int
+        get() = cf
+        set(v) { if (cf != v) { cf = v; if (follow) ensureVisible(v); invalidate() } }
+    /** Playback path: update playhead without forcing a full redraw every
+     * frame (caller throttles redraws to ~10 fps while playing). */
+    fun setCurrentFrameQuiet(v: Int) { cf = v; if (follow) ensureVisible(v) }
     var follow: Boolean = true
     var onEdit: ((frame: Int) -> Unit)? = null
     var onSeek: ((frame: Int) -> Unit)? = null

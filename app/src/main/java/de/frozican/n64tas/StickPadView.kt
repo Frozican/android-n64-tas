@@ -17,7 +17,13 @@ class StickPadView(ctx: Context) : View(ctx) {
     private var ny = 0f // -1..1, up positive
     private var lastTapMs = 0L
     /** Sync pad knob to a movie frame's stick values (seek/playback/edit). */
-    fun setPosition(x: Int, y: Int) { nx = x / 127f; ny = y / 127f; invalidate() }
+    fun setPosition(x: Int, y: Int) {
+        val nnx = x / 127f; val nny = y / 127f
+        if (kotlin.math.abs(nnx - nx) < 0.008f && kotlin.math.abs(nny - ny) < 0.008f) return
+        nx = nnx; ny = nny; invalidate()
+    }
+    /** Explicit center (the ◎ button next to the pad; double-tap also works). */
+    fun center() { nx = 0f; ny = 0f; lastTapMs = 0L; onStick?.invoke(0, 0); invalidate() }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     override fun onDraw(c: Canvas) {
@@ -33,7 +39,7 @@ class StickPadView(ctx: Context) : View(ctx) {
         paint.color = Color.rgb(80, 200, 255)
         c.drawCircle(cx + nx * r, cy - ny * r, 34f, paint)
         paint.color = Color.WHITE; paint.textSize = 30f
-        c.drawText("Stick (${(nx * 127).toInt()},${(ny * 127).toInt()})  2x tap = 0,0", 24f, 40f, paint)
+        c.drawText("Stick (${(nx * 127).toInt()},${(ny * 127).toInt()})  ◎ = 0,0", 24f, 40f, paint)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
