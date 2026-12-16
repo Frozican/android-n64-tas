@@ -67,13 +67,23 @@ static uint32_t *fb=NULL; static int fb_cap=0;
 static char sysdir[512]="/data/local/tmp";
 static char savedir[640]="/data/local/tmp";
 static char last_error[512]="";
-static FILE *log_file=NULL;
+static int log_fd=-1;
 static void flog(const char*fmt,...){
-    char buf[1024]; va_list ap; va_start(ap,fmt);
-    vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
+    char buf[1200]; va_list ap; va_start(ap,fmt);
+    int n=vsnprintf(buf,sizeof buf-2,fmt,ap); va_end(ap);
+    if(n<0) return; if(n>(int)sizeof buf-2) n=sizeof buf-2;
+    buf[n++]='\n'; buf[n]=0;
     __android_log_print(ANDROID_LOG_INFO,"n64tas","%s",buf);
-    if(log_file){ fprintf(log_file,"%s\n",buf); fflush(log_file);
-        fsync(fileno(log_file)); } // survive native crash: every line durable
+    // v0.8: raw write()+fsync, no stdio buffering. In v0.7 NO native
+    // line reached the log at all, so stdio is out of the picture.
+    if(log_fd>=0){ ssize_t w=write(log_fd,buf,n); (void)w; fsync(log_fd); }
+}
+// Durable step marker: UI reads this after core death even if log fails.
+static void write_step(const char*step){
+    char path[700]; snprintf(path,sizeof path,"%s/last_step.txt",sysdir);
+    int fd=open(path,O_WRONLY|O_CREAT|O_TRUNC,0666);
+    if(fd>=0){ ssize_t w=write(fd,step,strlen(step)); (void)w; fsync(fd); close(fd); }
+    flog("STEP %s",step);
 }
 
 // Native crash handler: write the fatal signal to the log file with
@@ -106,16 +116,22 @@ static void install_crash_handler(const char*path){
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV,&sa,NULL); sigaction(SIGABRT,&sa,NULL);
     sigaction(SIGBUS,&sa,NULL);  sigaction(SIGILL,&sa,NULL);
-    sigaction(SIGFPE,&sa,NULL);
+    sigaction(SIGFPE,&sa,NULL);  sigaction(SIGTRAP,&sa,NULL);
+    sigaction(SIGSYS,&sa,NULL);  sigaction(SIGSTKFLT,&sa,NULL);
 }
 static void log_open(void){
-    if(log_file){ fclose(log_file); log_file=NULL; }
     char path[700]; snprintf(path,sizeof path,"%s/n64tas.log",sysdir);
-    log_file=fopen(path,"a"); // append: never destroy the crash log
-    flog("=== N64 TAS v0.7 core log, pid=%d tid=%ld ===",(int)getpid(),(long)syscall(186));
+    if(log_fd>=0) close(log_fd);
+    log_fd=open(path,O_WRONLY|O_APPEND|O_CREAT,0666);
+    // Handler BEFORE anything core-related, and before first log line
+    // that could be the last one.
     install_crash_handler(path);
+    flog("=== N64 TAS v0.8 core log, pid=%d tid=%ld log_fd=%d path=%s ===",
+        (int)getpid(),(long)syscall(186),log_fd,path);
+    if(log_fd<0) __android_log_print(ANDROID_LOG_ERROR,"n64tas","cannot open log %s",path);
 }
 static bool core_initialized=false, game_loaded=false, software_mode=false;
+static bool core_is_parallel=false;
 static bool audio_enabled=true; // v0.7: false in safe mode (no audio initially)
 static long frames_run=0;
 static void *rom_buf=NULL;
@@ -236,6 +252,22 @@ static void core_log(int level,const char*fmt,...){
 }
 static const char* core_option(const char*key){
     const char*v=NULL;
+    if(core_is_parallel){
+        if(!strcmp(key,"parallel-n64-gfxplugin")) v=software_mode?"angrylion":"gliden64";
+        else if(!strcmp(key,"parallel-n64-rspplugin")) v=software_mode?"cxd4":"hle";
+        else if(!strcmp(key,"parallel-n64-cpucore")) v=software_mode?"pure_interpreter":"dynamic_recompiler";
+        else if(!strcmp(key,"parallel-n64-screensize")) v="320x240";
+        else if(!strcmp(key,"parallel-n64-angrylion-multithread")) v="1";
+        else if(!strcmp(key,"parallel-n64-angrylion-sync")) v="High";
+        else if(!strcmp(key,"parallel-n64-pak1")) v="none";
+        else if(!strcmp(key,"parallel-n64-pak2")) v="none";
+        else if(!strcmp(key,"parallel-n64-pak3")) v="none";
+        else if(!strcmp(key,"parallel-n64-pak4")) v="none";
+        else if(!strcmp(key,"parallel-n64-astick-deadzone")) v="0";
+        else if(!strcmp(key,"parallel-n64-astick-sensitivity")) v="100";
+        flog("option %s = %s",key,v?v:"(core default)");
+        return v;
+    }
     if(!strcmp(key,"mupen64plus-rdp-plugin")) v=software_mode?"angrylion":"gliden64";
     else if(!strcmp(key,"mupen64plus-rsp-plugin")) v=software_mode?"cxd4":"hle";
     else if(!strcmp(key,"mupen64plus-cpucore")) v=software_mode?"pure_interpreter":"dynamic_recompiler"; // v0.7: safest, no dynarec/cached interp in safe mode
@@ -270,6 +302,7 @@ static const char* core_option(const char*key){
 // Never write into SET_* structs; only fill GET_* outputs.
 static ctx_reset_fn hw_context_reset=NULL, hw_context_destroy=NULL;
 static bool env_cb(unsigned cmd, void *data){
+    flog("env_cb cmd=%u data=%p",cmd,data);
     switch(cmd){
         case 1: return true; // SET_ROTATION
         case 2: *(bool*)data=false; return true; // GET_OVERSCAN
@@ -405,6 +438,16 @@ JNIEXPORT void JNICALL Java_de_frozican_n64tas_NativeLocal_nativeLog(JNIEnv*env,
     const char*m=(*env)->GetStringUTFChars(env,msg,NULL);
     if(m){ flog("[app] %s",m); (*env)->ReleaseStringUTFChars(env,msg,m); }
 }
+JNIEXPORT void JNICALL Java_de_frozican_n64tas_NativeLocal_installLog(JNIEnv*env,jobject thiz,jstring dir){
+    const char*dp=(*env)->GetStringUTFChars(env,dir,NULL);
+    strncpy(sysdir,dp,sizeof sysdir-1); sysdir[sizeof sysdir-1]=0;
+    snprintf(savedir,sizeof savedir,"%s/save",sysdir);
+    mkdir(sysdir,0777); mkdir(savedir,0777);
+    log_open(); // signal handler installed here, at CoreService start,
+                // long before any core dlopen
+    write_step("installLog done (handler armed)");
+    (*env)->ReleaseStringUTFChars(env,dir,dp);
+}
 JNIEXPORT jstring JNICALL Java_de_frozican_n64tas_NativeLocal_lastError(JNIEnv*env,jobject thiz){
     return (*env)->NewStringUTF(env,last_error);
 }
@@ -419,7 +462,9 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_NativeLocal_init(JNIEnv*env,j
     audio_enabled=!software_mode;
     last_error[0]=0;
     log_open();
-    flog("init core=%s rom=%s dir=%s software=%d",cp,rp,dp,(int)software_mode);
+    core_is_parallel = strstr(cp,"parallel")!=NULL;
+    flog("init core=%s rom=%s dir=%s software=%d parallel=%d",cp,rp,dp,(int)software_mode,(int)core_is_parallel);
+    write_step("init enter");
     // v0.6: EGL is created ONLY if the core requests HW rendering
     // (SET_HW_RENDER). Safe/software mode must work even if EGL pbuffer
     // creation fails on this device -- v0.5 required EGL in both modes.
@@ -430,12 +475,24 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_NativeLocal_init(JNIEnv*env,j
         if(hw_active && hw_context_destroy && egl_make_current()) hw_context_destroy();
         flog("deinit previous core"); p_deinit(); core_initialized=false; }
     free(rom_buf); rom_buf=NULL;
+    static char loaded_core_path[512]="";
+    if(core && strcmp(loaded_core_path,cp)){
+        // Switching core (mupen -> parallel fallback): a fresh :core
+        // process normally handles this, but never reuse wrong symbols.
+        flog("core switch %s -> %s: dlclose old",loaded_core_path,cp);
+        write_step("dlclose old core");
+        dlclose(core); core=NULL;
+    }
     if(!core){
+        write_step("dlopen core start");
+        flog("dlopen %s RTLD_NOW...",cp);
         core=dlopen(cp,RTLD_NOW|RTLD_LOCAL);
         if(!core){ flog("dlopen RTLD_NOW failed: %s (retry LAZY)",dlerror());
             core=dlopen(cp,RTLD_LAZY|RTLD_LOCAL); }
-        if(!core){ snprintf(last_error,sizeof last_error,"dlopen: %s",dlerror()); flog("%s",last_error); goto fail; }
-        flog("core dlopen ok");
+        if(!core){ snprintf(last_error,sizeof last_error,"dlopen: %s",dlerror()); flog("%s",last_error); write_step("dlopen FAILED"); goto fail; }
+        strncpy(loaded_core_path,cp,sizeof loaded_core_path-1);
+        flog("core dlopen ok handle=%p",core);
+        write_step("dlopen core done");
         p_set_env=dlsym(core,"retro_set_environment");
         p_set_video=dlsym(core,"retro_set_video_refresh");
         p_set_audio=dlsym(core,"retro_set_audio_sample");
@@ -450,12 +507,25 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_NativeLocal_init(JNIEnv*env,j
         p_mem_data=dlsym(core,"retro_get_memory_data"); p_mem_size=dlsym(core,"retro_get_memory_size");
         p_set_port=dlsym(core,"retro_set_controller_port_device");
         p_av_info=dlsym(core,"retro_get_system_av_info");
+        flog("symbols env=%p video=%p audio=%p batch=%p poll=%p state=%p init=%p deinit=%p load=%p unload=%p run=%p reset=%p sersize=%p ser=%p unser=%p mem=%p port=%p av=%p",
+            (void*)p_set_env,(void*)p_set_video,(void*)p_set_audio,(void*)p_set_audio_batch,
+            (void*)p_set_poll,(void*)p_set_state,(void*)p_init,(void*)p_deinit,(void*)p_load,
+            (void*)p_unload,(void*)p_run,(void*)p_reset,(void*)p_ser_size,(void*)p_serialize,
+            (void*)p_unserialize,(void*)p_mem_data,(void*)p_set_port,(void*)p_av_info);
+        write_step("dlsym done");
         if(!p_set_env||!p_set_video||!p_init||!p_load||!p_run){
             snprintf(last_error,sizeof last_error,"core symbols missing"); goto fail; }
     }
-    p_set_env(env_cb); p_set_video(video_cb); p_set_audio(audio_cb);
-    p_set_audio_batch(audio_batch_cb); p_set_poll(poll_cb); p_set_state(state_cb);
+    write_step("retro_set_environment");
+    p_set_env(env_cb);
+    write_step("retro_set_video_refresh"); p_set_video(video_cb);
+    write_step("retro_set_audio_sample"); if(p_set_audio)p_set_audio(audio_cb);
+    write_step("retro_set_audio_sample_batch"); if(p_set_audio_batch)p_set_audio_batch(audio_batch_cb);
+    write_step("retro_set_input_poll"); if(p_set_poll)p_set_poll(poll_cb);
+    write_step("retro_set_input_state"); if(p_set_state)p_set_state(state_cb);
+    write_step("retro_init start");
     flog("retro_init..."); p_init(); core_initialized=true; flog("retro_init done");
+    write_step("retro_init done");
     FILE*f=fopen(rp,"rb");
     if(!f){ snprintf(last_error,sizeof last_error,"cannot open ROM file"); goto fail; }
     fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
@@ -471,15 +541,21 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_NativeLocal_init(JNIEnv*env,j
         snprintf(last_error,sizeof last_error,
             "bad ROM header %02X %02X %02X %02X (expected z64 80 37 12 40)",
             h[0],h[1],h[2],h[3]); goto fail; }
+    flog("ROM read ok size=%ld title=%.20s",sz,(char*)rom_buf+32);
+    write_step("rom read done");
     struct game_info gi={rp,rom_buf,(size_t)sz,NULL};
     audio_head=0; audio_len=0; frames_run=0;
     flog("retro_load_game size=%ld hw_active=%d...",sz,(int)hw_active);
+    write_step("retro_load_game start");
     bool ok=p_load(&gi);
     flog("retro_load_game -> %d hw_active=%d",ok,(int)hw_active);
+    write_step(ok?"retro_load_game ok":"retro_load_game returned false");
     if(!ok){ snprintf(last_error,sizeof last_error,
         "retro_load_game failed (try Safe/Software mode in the menu)"); goto fail; }
     game_loaded=true;
+    write_step("retro_set_controller_port_device");
     if(p_set_port) p_set_port(0,1); // RETRO_DEVICE_JOYPAD
+    write_step("init done");
     (*env)->ReleaseStringUTFChars(env,corePath,cp);
     (*env)->ReleaseStringUTFChars(env,romPath,rp);
     (*env)->ReleaseStringUTFChars(env,dir,dp);

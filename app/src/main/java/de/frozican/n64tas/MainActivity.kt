@@ -107,7 +107,7 @@ class MainActivity : Activity() {
         AppLog.installCrashHandler("ui")
         val prevCrash = AppLog.previousLoadCrash()
         if (prevCrash == null) AppLog.rotate() // keep crash log intact otherwise
-        AppLog.log("MainActivity onCreate v0.7 prevLoadCrash=$prevCrash")
+        AppLog.log("MainActivity onCreate v0.8 prevLoadCrash=$prevCrash")
         Native.onCoreDied = { runOnUiThread { onCoreDied() } }
         Native.bind(this) // core runs in :core process; bind early
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
@@ -485,12 +485,12 @@ class MainActivity : Activity() {
     ).setPositiveButton("OK", null).show()
 
     // ---- emulation core glue ----
-    private fun corePath(): String {
-        val dir = applicationInfo.nativeLibraryDir
-        val expected = File(dir, "libcore_mupen64plus_next_gles3.so")
-        if (expected.exists()) return expected.absolutePath
-        return File(dir).listFiles()?.firstOrNull { it.name.startsWith("libcore") && it.name.endsWith(".so") }?.absolutePath ?: expected.absolutePath
-    }
+    private fun corePath(name: String = "libcore_mupen64plus_next_gles3.so"): String =
+        File(applicationInfo.nativeLibraryDir, name).absolutePath
+    /** v0.8: if Mupen64Plus-Next dies on this device, auto-try Parallel N64. */
+    private fun coreCandidates(): List<String> = listOf(
+        "libcore_mupen64plus_next_gles3.so", "libcore_parallel_n64.so"
+    ).map { corePath(it) }.filter { File(it).exists() }
     /** Normalise any N64 ROM byte order to big-endian z64.
      * z64 = 80 37 12 40, v64 = 37 80 40 12 (16-bit swapped),
      * n64 = 40 12 37 80 (32-bit reversed). The file extension often lies
@@ -590,7 +590,7 @@ class MainActivity : Activity() {
             return L.t("Core-Prozess startet nicht", "Core process failed to start") to
                 (Native.loadError ?: "?")
         }
-        if (!File(corePath()).exists()) {
+        if (coreCandidates().isEmpty()) {
             return L.t("Core fehlt", "Core missing") to corePath()
         }
         val normalized = runCatching { normalizeRom(file.readBytes()) }.getOrNull()
@@ -605,15 +605,22 @@ class MainActivity : Activity() {
         if (file.absolutePath != z64.absolutePath) z64.writeBytes(normalized)
         currentRomFile = z64; currentRomName = name
         File(filesDir, "save").mkdirs()
-        var ok = Native.init(corePath(), z64.absolutePath, filesDir.absolutePath, softwareMode)
-        if (!ok && !softwareMode) {
-            // Hardware mode failed (or its process died): retry once safe.
-            // Native.init rebinds a fresh :core process if needed.
-            Native.nativeLog("HW init failed (${Native.lastError()}), auto-retry safe mode")
-            softwareMode = true
-            getSharedPreferences("settings", MODE_PRIVATE).edit()
-                .putBoolean("software", true).apply()
-            ok = Native.init(corePath(), z64.absolutePath, filesDir.absolutePath, true)
+        var ok = false
+        for (candidate in coreCandidates()) {
+            AppLog.log("trying core $candidate software=$softwareMode")
+            ok = Native.init(candidate, z64.absolutePath, filesDir.absolutePath, softwareMode)
+            if (!ok && !softwareMode) {
+                Native.nativeLog("HW init failed (${Native.lastError()}), auto-retry safe mode")
+                softwareMode = true
+                getSharedPreferences("settings", MODE_PRIVATE).edit()
+                    .putBoolean("software", true).apply()
+                ok = Native.init(candidate, z64.absolutePath, filesDir.absolutePath, true)
+            }
+            if (ok) { AppLog.log("core OK: $candidate"); break }
+            val step = runCatching { File(filesDir, "last_step.txt").readText() }.getOrDefault("?")
+            AppLog.log("core FAILED/died: $candidate died=${Native.coreDied} last_step=$step err=${Native.lastError()} -> next candidate")
+            // Fresh :core process for the next core (transact rebinds).
+            Native.ensureLoaded()
         }
         if (!ok) {
             return L.t("ROM laden fehlgeschlagen", "Failed to load ROM") to

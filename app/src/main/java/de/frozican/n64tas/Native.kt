@@ -39,6 +39,7 @@ object NativeLocal {
     external fun getAudio(): ShortArray
     external fun lastError(): String
     external fun nativeLog(msg: String)
+    external fun installLog(dir: String)
 }
 
 /**

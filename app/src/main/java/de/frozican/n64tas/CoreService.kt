@@ -45,7 +45,13 @@ class CoreService : Service() {
         AppLog.installCrashHandler("core")
         Native.local = true
         val ok = NativeLocal.ensureLoaded()
-        AppLog.log("CoreService onCreate pid=${android.os.Process.myPid()} libtas loaded=$ok ${NativeLocal.loadError ?: ""}")
+        AppLog.log("CoreService onCreate v0.8 pid=${android.os.Process.myPid()} libtas loaded=$ok ${NativeLocal.loadError ?: ""}")
+        // v0.8: native signal handler + write()-log armed NOW, at service
+        // start, long before any core dlopen (v0.7 armed it inside init
+        // and no native line ever reached the log).
+        if (ok) runCatching { NativeLocal.installLog(filesDir.absolutePath) }
+            .onFailure { AppLog.log("installLog failed: $it") }
+        AppLog.log("native installLog done")
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
