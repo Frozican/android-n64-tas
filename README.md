@@ -5,8 +5,13 @@ frame, edit inputs (buttons + analog stick) in a piano roll, and save
 your movie. Sister project of
 [android-snes-tas](https://github.com/Frozican/android-snes-tas).
 
-## Features (v0.2)
-- Load a ROM via file picker (your own `.n64`/`.z64`/`.v64`, copied internally)
+## Features (v0.4)
+- Load a ROM via file picker (your own `.n64`/`.z64`/`.v64`, copied internally).
+  Byte order is detected from the ROM magic (not the extension — a `.n64`
+  file can contain v64 data) and normalised to z64 before loading
+- **Safe/software mode** (☰ menu): Angrylion software RDP + cxd4 RSP +
+  cached interpreter instead of GLideN64 + dynarec, for phones where the
+  hardware renderer crashes on ROM load. Slower, but stable
 - Play/pause, frame advance, rewind (−60 frames), reset/seek
 - Speed 0.25× / 0.5× / 1× / 2× / 4×
 - REC mode (on-screen gamepad + analog stick pad, inputs recorded per

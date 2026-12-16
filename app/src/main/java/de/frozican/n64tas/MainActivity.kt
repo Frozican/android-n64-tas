@@ -73,6 +73,9 @@ class MainActivity : Activity() {
     private lateinit var drawer: LinearLayout
     private lateinit var scrim: View
     private var soundOn = true
+    private var softwareMode = false
+    private var currentRomFile: File? = null
+    private var currentRomName = ""
     private var ramWatch = true
     private var audioTrack: AudioTrack? = null
     private var audioRate = 0
@@ -96,6 +99,7 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         L.lang = prefs.getString("lang", "de") ?: "de"
         soundOn = prefs.getBoolean("sound", true)
+        softwareMode = prefs.getBoolean("software", false)
         ramWatch = prefs.getBoolean("ram", true)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(18, 18, 24))
@@ -164,10 +168,11 @@ class MainActivity : Activity() {
         drawer.post { drawer.translationX = -drawer.width.toFloat(); drawer.visibility = View.GONE }
         setContentView(frameLayout)
         // restore previous ROM + movie if present
-        val romFile = File(filesDir, "rom.n64")
         val movieFile = File(filesDir, "autosave.json")
         if (movieFile.exists()) runCatching { movie.loadJson(movieFile.readText()) }
-        if (romFile.exists()) loadRom(romFile, movie.romName.ifEmpty { "rom.n64" })
+        val romFile = listOf(File(filesDir, "rom.z64"), File(filesDir, "rom.n64"),
+            File(filesDir, "rom.v64")).firstOrNull { it.exists() }
+        if (romFile != null) loadRom(romFile, movie.romName.ifEmpty { romFile.name })
         val savedFrame = prefs.getInt("frame", 0)
         if (romLoaded && savedFrame > 0) { seekTo(savedFrame); prefs.edit().remove("frame").apply() }
         updateLabels(); refresh()
@@ -261,6 +266,18 @@ class MainActivity : Activity() {
             if (!soundOn) flushAudio()
             toast(L.t(if (soundOn) "Ton an" else "Ton aus", if (soundOn) "Sound on" else "Sound off")) }
             .also { soundItem = it })
+        lateinit var softwareItem: Button
+        fun softwareLabel() = L.t(
+            "🛡 Safe/Software-Modus: ${if (softwareMode) "AN" else "AUS"}",
+            "🛡 Safe/software mode: ${if (softwareMode) "ON" else "OFF"}")
+        panel.addView(menuItem(softwareLabel()) {
+            softwareMode = !softwareMode
+            prefs.edit().putBoolean("software", softwareMode).apply()
+            softwareItem.text = softwareLabel()
+            val f = currentRomFile
+            if (f != null && f.exists()) loadRom(f, currentRomName)
+            else toast(softwareLabel()) }
+            .also { softwareItem = it })
         panel.addView(menuItem(ramLabel()) {
             ramWatch = !ramWatch
             prefs.edit().putBoolean("ram", ramWatch).apply()
@@ -281,7 +298,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.2.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.4.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .m64 Import/Export, Video-Export (MP4).\nCore: Mupen64Plus-Next GLES3 (libretro).\n" +
@@ -381,18 +398,81 @@ class MainActivity : Activity() {
         if (expected.exists()) return expected.absolutePath
         return File(dir).listFiles()?.firstOrNull { it.name.startsWith("libcore") && it.name.endsWith(".so") }?.absolutePath ?: expected.absolutePath
     }
+    /** Normalise any N64 ROM byte order to big-endian z64.
+     * z64 = 80 37 12 40, v64 = 37 80 40 12 (16-bit swapped),
+     * n64 = 40 12 37 80 (32-bit reversed). The file extension often lies
+     * (Frozi's SM64 JP is v64 data in a .n64 file) — trust the magic. */
+    private fun normalizeRom(bytes: ByteArray): ByteArray? {
+        if (bytes.size < 1024 * 1024) return null
+        val b = bytes.copyOf()
+        fun u(i: Int) = b[i].toInt() and 0xFF
+        when {
+            u(0) == 0x80 && u(1) == 0x37 && u(2) == 0x12 && u(3) == 0x40 -> return b
+            u(0) == 0x37 && u(1) == 0x80 && u(2) == 0x40 && u(3) == 0x12 -> {
+                var i = 0
+                while (i + 1 < b.size) { val t = b[i]; b[i] = b[i + 1]; b[i + 1] = t; i += 2 }
+                return b
+            }
+            u(0) == 0x40 && u(1) == 0x12 && u(2) == 0x37 && u(3) == 0x80 -> {
+                var i = 0
+                while (i + 3 < b.size) {
+                    val t0 = b[i]; val t1 = b[i + 1]
+                    b[i] = b[i + 3]; b[i + 1] = b[i + 2]; b[i + 2] = t1; b[i + 3] = t0; i += 4
+                }
+                return b
+            }
+            else -> return null
+        }
+    }
+    private fun romError(title: String, msg: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(msg)
+            .setPositiveButton("OK", null)
+            .setNeutralButton(L.t("🛡 Safe-Modus an", "🛡 Enable safe mode")) { _, _ ->
+                if (!softwareMode) {
+                    softwareMode = true
+                    getSharedPreferences("settings", MODE_PRIVATE).edit()
+                        .putBoolean("software", true).apply()
+                    val f = currentRomFile
+                    if (f != null && f.exists()) loadRom(f, currentRomName)
+                }
+            }.show()
+    }
     private fun loadRom(file: File, name: String) {
         pause()
-        if (!File(corePath()).exists()) { toast(L.t("Core fehlt: ${corePath()}", "Core missing: ${corePath()}")); return }
-        if (Native.init(corePath(), file.absolutePath, filesDir.absolutePath)) {
+        if (!File(corePath()).exists()) {
+            romError(L.t("Core fehlt", "Core missing"), corePath()); return
+        }
+        val normalized = runCatching { normalizeRom(file.readBytes()) }.getOrNull()
+        if (normalized == null) {
+            val head = runCatching { file.readBytes().take(4)
+                .joinToString(" ") { "%02X".format(it.toInt() and 0xFF) } }.getOrDefault("?")
+            romError(L.t("Keine gültige N64-ROM", "Not a valid N64 ROM"),
+                L.t("Header: $head\nErwartet z64/v64/n64-Magic. Ist die Datei eine N64-ROM (.z64/.v64/.n64)?",
+                    "Header: $head\nExpected z64/v64/n64 magic. Is this an N64 ROM (.z64/.v64/.n64)?"))
+            return
+        }
+        val z64 = File(filesDir, "rom.z64")
+        if (file.absolutePath != z64.absolutePath) z64.writeBytes(normalized)
+        currentRomFile = z64; currentRomName = name
+        if (Native.init(corePath(), z64.absolutePath, filesDir.absolutePath, softwareMode)) {
             romLoaded = true; movie.romName = name; frame = 0
-            snapshots.clear(); snapshotAt(0)
-            Native.runFrame(0, 0, 0) // first picture; counts as frame 0 input? no: undo below
-            // re-init state to true frame 0 for clean TAS start
+            snapshots.clear()
+            // Run first frames BEFORE any serialize (v0.3 crashed serialising
+            // a never-run game), then reset to a clean frame 0 and snapshot it.
+            Native.runFrame(0, 0, 0); Native.runFrame(0, 0, 0)
+            Native.reset()
+            snapshotAt(0)
+            Native.runFrame(movie.buttons(0), movie.stickX(0), movie.stickY(0))
             snapshots[0]?.let { Native.unserialize(it) }
             audioTrack?.release(); audioTrack = null; audioRate = 0; discardAudio()
             toast(L.t("ROM geladen: $name", "ROM loaded: $name")); refresh()
-        } else toast(L.t("ROM laden fehlgeschlagen: ${Native.lastError()}", "Failed to load ROM: ${Native.lastError()}"))
+        } else {
+            romLoaded = false
+            romError(L.t("ROM laden fehlgeschlagen", "Failed to load ROM"),
+                Native.lastError() + "\n\n" + L.t(
+                    "Tipp: Safe/Software-Modus im ☰-Menü einschalten und erneut laden.",
+                    "Tip: enable Safe/software mode in the ☰ menu and load again."))
+        }
     }
     private fun snapshotAt(f: Int) {
         Native.serialize()?.let { snapshots[f] = it }
@@ -429,7 +509,9 @@ class MainActivity : Activity() {
     private fun seekTo(target: Int) {
         if (!romLoaded) return
         val base = snapshots.keys.lastOrNull { it <= target } ?: 0
-        snapshots[base]?.let { Native.unserialize(it) }
+        val state = snapshots[base]
+        if (state != null) Native.unserialize(state)
+        else if (base == 0) { Native.reset(); snapshotAt(0) }
         frame = base
         while (frame < target) {
             if (frame % 120 == 0 && !snapshots.containsKey(frame)) snapshotAt(frame)
@@ -526,8 +608,10 @@ class MainActivity : Activity() {
             when (req) {
                 REQ_ROM -> {
                     val bytes = contentResolver.openInputStream(uri)!!.readBytes()
-                    val f = File(filesDir, "rom.n64"); f.writeBytes(bytes)
-                    val name = uri.lastPathSegment?.substringAfterLast('/') ?: "rom.n64"
+                    val name = uri.lastPathSegment?.substringAfterLast('/') ?: "rom.z64"
+                    val ext = name.substringAfterLast('.', "z64").lowercase()
+                        .takeIf { it in listOf("z64", "v64", "n64") } ?: "z64"
+                    val f = File(cacheDir, "picked.$ext"); f.writeBytes(bytes)
                     loadRom(f, name)
                 }
                 REQ_MOVIE_LOAD -> {

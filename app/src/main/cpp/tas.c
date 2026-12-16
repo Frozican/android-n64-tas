@@ -7,6 +7,8 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <android/log.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -57,6 +59,9 @@ static int fb_w=320, fb_h=240;
 static uint32_t *fb=NULL; static int fb_cap=0;
 static char sysdir[512]="/data/local/tmp";
 static char last_error[256]="";
+static bool core_initialized=false, game_loaded=false, software_mode=false;
+static long frames_run=0;
+static void *rom_buf=NULL;
 #define HW_W 640
 #define HW_H 480
 static EGLDisplay egl_dpy=EGL_NO_DISPLAY;
@@ -109,11 +114,15 @@ static void hw_ensure_fbo(void){
 }
 static uintptr_t hw_get_fb(void){ hw_ensure_fbo(); return (uintptr_t)hw_fbo; }
 static void* hw_get_proc(const char*sym){ return (void*)eglGetProcAddress(sym); }
-static void core_log(int level,const char*fmt,...){ (void)level;(void)fmt; }
+static void core_log(int level,const char*fmt,...){
+    char buf[512]; va_list ap; va_start(ap,fmt);
+    vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
+    __android_log_print(level<=1?ANDROID_LOG_ERROR:ANDROID_LOG_INFO,"n64tas-core","%s",buf);
+}
 static const char* core_option(const char*key){
-    if(!strcmp(key,"mupen64plus-rdp-plugin")) return "gliden64";
-    if(!strcmp(key,"mupen64plus-rsp-plugin")) return "hle";
-    if(!strcmp(key,"mupen64plus-cpucore")) return "dynamic_recompiler";
+    if(!strcmp(key,"mupen64plus-rdp-plugin")) return software_mode?"angrylion":"gliden64";
+    if(!strcmp(key,"mupen64plus-rsp-plugin")) return software_mode?"cxd4":"hle";
+    if(!strcmp(key,"mupen64plus-cpucore")) return software_mode?"cached_interpreter":"dynamic_recompiler";
     if(!strcmp(key,"mupen64plus-43screensize")) return "320x240";
     if(!strcmp(key,"mupen64plus-169screensize")) return "640x360";
     if(!strcmp(key,"mupen64plus-EnableFBEmulation")) return "True";
@@ -130,14 +139,23 @@ static const char* core_option(const char*key){
     if(!strcmp(key,"mupen64plus-astick-sensitivity")) return "100";
     return NULL;
 }
+// Environment callback: ONLY answer true for commands we fully implement.
+// Returning true for GET_* commands without filling the struct makes the
+// core dereference uninitialised data -> segfault on ROM load (v0.3 bug).
 static bool env_cb(unsigned cmd, void *data){
     switch(cmd){
-        case 10: pixel_format=*(int*)data; return true;
-        case 9: case 30: case 31: *(const char**)data=sysdir; return true;
-        case 15: { struct variable*v=(struct variable*)data;
-            v->value=core_option(v->key); return v->value!=NULL; }
-        case 17: *(bool*)data=false; return true;
-        case 14: { struct hw_render*hw=(struct hw_render*)data;
+        case 1: return true; // SET_ROTATION (ignored)
+        case 2: *(bool*)data=false; return true; // GET_OVERSCAN
+        case 3: *(bool*)data=true; return true; // GET_CAN_DUPE
+        case 6: { struct { const char*msg; unsigned frames; } *m=data;
+            if(m && m->msg) LOG("core: %s",m->msg); return true; } // SET_MESSAGE
+        case 7: LOG("core requested shutdown"); return true; // SHUTDOWN
+        case 8: return true; // SET_PERFORMANCE_LEVEL (ignored)
+        case 9: case 30: case 31: // system / core assets / save directory
+            *(const char**)data=sysdir; return true;
+        case 10: pixel_format=*(int*)data; return true; // SET_PIXEL_FORMAT
+        case 11: return true; // SET_INPUT_DESCRIPTORS (ignored)
+        case 14: { struct hw_render*hw=(struct hw_render*)data; // SET_HW_RENDER
             if(hw->context_type!=4 && hw->context_type!=5 && hw->context_type!=2){
                 LOG("unsupported HW context %u",hw->context_type); return false; }
             hw_bottom_left=hw->bottom_left_origin;
@@ -147,16 +165,29 @@ static bool env_cb(unsigned cmd, void *data){
             hw_ensure_fbo();
             if(hw->context_reset) hw->context_reset();
             return true; }
+        case 15: { struct variable*v=(struct variable*)data; // GET_VARIABLE
+            v->value=core_option(v->key); return v->value!=NULL; }
+        case 16: return true; // SET_VARIABLES (we answer via GET_VARIABLE)
+        case 17: *(bool*)data=false; return true; // GET_VARIABLE_UPDATE
+        case 18: return true; // SET_SUPPORT_NO_GAME (ignored)
+        case 24: *(uint64_t*)data=(1ULL<<1)|(1ULL<<5); return true; // input caps: joypad+analog
         case 27: ((struct log_iface*)data)->log=(void*)core_log; return true;
-        case 3: *(bool*)data=true; return true;
-        case 7: *(bool*)data=false; return true;
-        case 16: case 11: case 35: case 32: case 8: case 44: case 36: case 13: case 58:
-        case 12: case 18: case 19: case 21: case 22: case 23: case 24: case 25: case 33:
-        case 34: case 37: case 38: case 39: case 42: case 43: case 45: case 46: case 47:
-        case 48: case 49: case 50: case 52: case 53: case 54: case 55: case 57: case 59:
-        case 60: case 61: case 62: case 63: case 64: case 65: case 66: case 67: case 68:
-            return true;
-        default: return false;
+        case 32: return true; // SET_SYSTEM_AV_INFO (ignored)
+        case 35: return true; // SET_CONTROLLER_INFO (ignored)
+        case 37: return true; // SET_GEOMETRY (ignored, video_cb gets real size)
+        case 38: *(const char**)data="Frozi"; return true; // GET_USERNAME
+        case 39: *(unsigned*)data=0; return true; // GET_LANGUAGE (English)
+        case 42: return true; // SET_SUPPORT_ACHIEVEMENTS (ignored)
+        case 44: return true; // SET_SERIALIZATION_QUIRKS (core writes quirks)
+        case 45: return true; // SET_HW_SHARED_CONTEXT (ignored)
+        case 48: *(int*)data=1|2; return true; // GET_AUDIO_VIDEO_ENABLE
+        case 50: *(bool*)data=false; return true; // GET_FASTFORWARDING
+        case 51: *(float*)data=60.0f; return true; // GET_TARGET_REFRESH_RATE
+        case 53: *(unsigned*)data=0; return true; // core options version 0 -> GET_VARIABLE
+        case 57: *(unsigned*)data=4; return true; // GET_PREFERRED_HW_RENDER: GLES3
+        case 62: *(unsigned*)data=1; return true; // GET_INPUT_MAX_USERS
+        case 64: return true; // SET_MINIMUM_AUDIO_LATENCY (ignored)
+        default: return false; // everything else: not implemented, say so
     }
 }
 static void video_cb(const void*data,unsigned w,unsigned h,size_t pitch){
@@ -219,13 +250,18 @@ static int16_t state_cb(unsigned port,unsigned device,unsigned index,unsigned id
 JNIEXPORT jstring JNICALL Java_de_frozican_n64tas_Native_lastError(JNIEnv*env,jobject thiz){
     return (*env)->NewStringUTF(env,last_error);
 }
-JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobject thiz,jstring corePath,jstring romPath,jstring dir){
+JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobject thiz,jstring corePath,jstring romPath,jstring dir,jboolean software){
     const char*cp=(*env)->GetStringUTFChars(env,corePath,NULL);
     const char*rp=(*env)->GetStringUTFChars(env,romPath,NULL);
     const char*dp=(*env)->GetStringUTFChars(env,dir,NULL);
-    strncpy(sysdir,dp,sizeof sysdir-1);
+    strncpy(sysdir,dp,sizeof sysdir-1); sysdir[sizeof sysdir-1]=0;
+    software_mode=(software==JNI_TRUE);
+    last_error[0]=0;
     if(!egl_make_current()) goto fail;
-    if(core && p_unload){ p_unload(); }
+    // Clean unload/reinit so loading a second ROM cannot crash on stale state.
+    if(game_loaded && p_unload){ p_unload(); game_loaded=false; }
+    if(core_initialized && p_deinit){ p_deinit(); core_initialized=false; }
+    free(rom_buf); rom_buf=NULL;
     if(!core){
         core=dlopen(cp,RTLD_NOW|RTLD_LOCAL);
         if(!core){ snprintf(last_error,sizeof last_error,"dlopen: %s",dlerror()); goto fail; }
@@ -243,25 +279,41 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobjec
         p_mem_data=dlsym(core,"retro_get_memory_data"); p_mem_size=dlsym(core,"retro_get_memory_size");
         p_set_port=dlsym(core,"retro_set_controller_port_device");
         p_av_info=dlsym(core,"retro_get_system_av_info");
-        if(!p_set_env||!p_load||!p_run){ snprintf(last_error,sizeof last_error,"core symbols missing"); goto fail; }
-        p_set_env(env_cb); p_set_video(video_cb); p_set_audio(audio_cb);
-        p_set_audio_batch(audio_batch_cb); p_set_poll(poll_cb); p_set_state(state_cb);
-        p_init();
+        if(!p_set_env||!p_set_video||!p_init||!p_load||!p_run){
+            snprintf(last_error,sizeof last_error,"core symbols missing"); goto fail; }
     }
-    FILE*f=fopen(rp,"rb"); if(!f){ snprintf(last_error,sizeof last_error,"cannot open ROM"); goto fail; }
+    p_set_env(env_cb); p_set_video(video_cb); p_set_audio(audio_cb);
+    p_set_audio_batch(audio_batch_cb); p_set_poll(poll_cb); p_set_state(state_cb);
+    p_init(); core_initialized=true;
+    FILE*f=fopen(rp,"rb");
+    if(!f){ snprintf(last_error,sizeof last_error,"cannot open ROM file"); goto fail; }
     fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
-    void*buf=malloc(sz); if(fread(buf,1,sz,f)!=(size_t)sz){} fclose(f);
-    struct game_info gi={rp,buf,(size_t)sz,NULL};
-    audio_head=0; audio_len=0;
+    if(sz<1024*1024){ fclose(f);
+        snprintf(last_error,sizeof last_error,"ROM too small (%ld bytes), not an N64 ROM?",sz); goto fail; }
+    rom_buf=malloc(sz);
+    if(!rom_buf || fread(rom_buf,1,sz,f)!=(size_t)sz){ fclose(f);
+        snprintf(last_error,sizeof last_error,"cannot read ROM file"); goto fail; }
+    fclose(f);
+    // Kotlin normalises every ROM to big-endian z64; verify the magic here.
+    const uint8_t*h=(const uint8_t*)rom_buf;
+    if(!(h[0]==0x80&&h[1]==0x37&&h[2]==0x12&&h[3]==0x40)){
+        snprintf(last_error,sizeof last_error,
+            "bad ROM header %02X %02X %02X %02X (expected z64 80 37 12 40)",
+            h[0],h[1],h[2],h[3]); goto fail; }
+    struct game_info gi={rp,rom_buf,(size_t)sz,NULL};
+    audio_head=0; audio_len=0; frames_run=0;
     bool ok=p_load(&gi);
-    if(p_set_port) p_set_port(0,1);
-    if(!ok){ snprintf(last_error,sizeof last_error,"retro_load_game failed"); goto fail; }
+    if(!ok){ snprintf(last_error,sizeof last_error,
+        "retro_load_game failed (try Safe/Software mode in the menu)"); goto fail; }
+    game_loaded=true;
+    if(p_set_port) p_set_port(0,1); // RETRO_DEVICE_JOYPAD
     (*env)->ReleaseStringUTFChars(env,corePath,cp);
     (*env)->ReleaseStringUTFChars(env,romPath,rp);
     (*env)->ReleaseStringUTFChars(env,dir,dp);
-    LOG("loaded %s",rp);
+    LOG("loaded %s (software=%d)",rp,(int)software_mode);
     return JNI_TRUE;
 fail:
+    if(game_loaded && p_unload){ p_unload(); game_loaded=false; }
     (*env)->ReleaseStringUTFChars(env,corePath,cp);
     (*env)->ReleaseStringUTFChars(env,romPath,rp);
     (*env)->ReleaseStringUTFChars(env,dir,dp);
@@ -269,11 +321,11 @@ fail:
 }
 JNIEXPORT void JNICALL Java_de_frozican_n64tas_Native_runFrame(JNIEnv*env,jobject thiz,jint btn,jint sx,jint sy){
     buttons=btn; stick_x=sx; stick_y=sy;
-    if(!egl_make_current()) return;
-    if(p_run) p_run();
+    if(!game_loaded || !egl_make_current()) return;
+    if(p_run){ p_run(); frames_run++; }
 }
 JNIEXPORT void JNICALL Java_de_frozican_n64tas_Native_reset(JNIEnv*env,jobject thiz){
-    if(egl_make_current() && p_reset)p_reset();
+    if(game_loaded && egl_make_current() && p_reset){ p_reset(); frames_run++; }
 }
 JNIEXPORT jint JNICALL Java_de_frozican_n64tas_Native_audioRate(JNIEnv*env,jobject thiz){
     if(!p_av_info) return 44100;
@@ -301,14 +353,21 @@ JNIEXPORT jintArray JNICALL Java_de_frozican_n64tas_Native_getFrame(JNIEnv*env,j
     (*env)->SetIntArrayRegion(env,a,0,fb_w*fb_h,(jint*)fb); return a;
 }
 JNIEXPORT jbyteArray JNICALL Java_de_frozican_n64tas_Native_serialize(JNIEnv*env,jobject thiz){
+    // Never serialize before the first frame ran: Mupen64Plus-Next can
+    // crash serialising a freshly loaded, never-run game (v0.3 bug).
+    if(!game_loaded||frames_run<1){ snprintf(last_error,sizeof last_error,"serialize before first frame"); return NULL; }
     if(!p_ser_size||!egl_make_current()) return NULL; size_t sz=p_ser_size(); if(!sz) return NULL;
-    void*buf=malloc(sz); if(!p_serialize(buf,sz)){free(buf);return NULL;}
+    void*buf=malloc(sz); if(!p_serialize(buf,sz)){free(buf);
+        snprintf(last_error,sizeof last_error,"retro_serialize failed"); return NULL;}
     jbyteArray a=(*env)->NewByteArray(env,sz);
     (*env)->SetByteArrayRegion(env,a,0,sz,buf); free(buf); return a;
 }
 JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_unserialize(JNIEnv*env,jobject thiz,jbyteArray data){
-    if(!p_unserialize||!data||!egl_make_current()) return JNI_FALSE;
+    if(!game_loaded||!p_unserialize||!data||!egl_make_current()) return JNI_FALSE;
     jsize sz=(*env)->GetArrayLength(env,data);
+    if(p_ser_size && (size_t)sz!=p_ser_size()){
+        snprintf(last_error,sizeof last_error,"savestate size %d != core size %zu",sz,p_ser_size());
+        return JNI_FALSE; }
     void*buf=malloc(sz); (*env)->GetByteArrayRegion(env,data,0,sz,buf);
     bool ok=p_unserialize(buf,sz); free(buf); return ok?JNI_TRUE:JNI_FALSE;
 }

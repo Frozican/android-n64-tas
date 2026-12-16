@@ -2,7 +2,7 @@ package de.frozican.n64tas
 
 object Native {
     init { System.loadLibrary("tas") }
-    external fun init(corePath: String, romPath: String, dir: String): Boolean
+    external fun init(corePath: String, romPath: String, dir: String, software: Boolean): Boolean
     /** buttons = 14-bit N64 mask, stick X/Y -128..127 (Y up-positive). */
     external fun runFrame(buttons: Int, stickX: Int, stickY: Int)
     external fun reset()
