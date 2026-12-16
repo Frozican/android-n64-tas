@@ -12,5 +12,9 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- Emulation core in its own process: a native crash during ROM
+             load kills only :core, the UI survives and shows the log. -->
+        <service android:name=".CoreService" android:process=":core"
+            android:exported="false"/>
     </application>
 </manifest>

@@ -28,6 +28,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.ProgressBar
 import android.widget.Toast
+import android.app.ProgressDialog
 import java.io.File
 
 class GameView(ctx: android.content.Context) : View(ctx) {
@@ -83,6 +84,8 @@ class MainActivity : Activity() {
     private var ramWatch = true
     private var audioTrack: AudioTrack? = null
     private var audioRate = 0
+    @Volatile private var loading = false
+    private var crashDialogShown = false
 
     private val tick = object : Runnable {
         override fun run() {
@@ -100,6 +103,13 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.init(this)
+        AppLog.installCrashHandler("ui")
+        val prevCrash = AppLog.previousLoadCrash()
+        if (prevCrash == null) AppLog.rotate() // keep crash log intact otherwise
+        AppLog.log("MainActivity onCreate v0.7 prevLoadCrash=$prevCrash")
+        Native.onCoreDied = { runOnUiThread { onCoreDied() } }
+        Native.bind(this) // core runs in :core process; bind early
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         L.lang = prefs.getString("lang", "de") ?: "de"
         soundOn = prefs.getBoolean("sound", true)
@@ -200,6 +210,7 @@ class MainActivity : Activity() {
         updateLabels(); refresh()
         // Startup reached the end: clear the crash guard.
         handler.post { prefs.edit().putBoolean("startupGuard", false).apply() }
+        if (prevCrash != null) handler.post { showPreviousCrashDialog(prevCrash) }
     }
 
     private fun row(vararg views: View) = LinearLayout(this).apply {
@@ -329,9 +340,44 @@ class MainActivity : Activity() {
         }
     }
     private fun logText(): String {
-        val f = File(filesDir, "n64tas.log")
-        return if (f.exists()) f.readText().takeLast(60000)
-            else L.t("Kein Log (noch keine ROM geladen)", "No log yet (no ROM loaded)")
+        val cur = AppLog.tail()
+        val prev = runCatching {
+            File(filesDir, "n64tas-prev.log").takeIf { it.exists() }?.readText()?.takeLast(20000)
+        }.getOrNull()
+        val all = listOfNotNull(prev?.let { "--- previous session ---\n$it" },
+            cur.ifEmpty { null }).joinToString("\n")
+        return all.ifEmpty {
+            L.t("Kein Log (noch keine ROM geladen)", "No log yet (no ROM loaded)") }
+    }
+    /** Core process died: UI is still alive, show the persisted log. */
+    private fun onCoreDied() {
+        if (loading) return // loadRom shows its own dialog with the log
+        playing = false; romLoaded = false; updateLabels()
+        if (crashDialogShown) return
+        crashDialogShown = true
+        showCrashDialog(L.t("Core abgestürzt", "Core crashed"))
+    }
+    private fun showPreviousCrashDialog(marker: String) {
+        AppLog.log("showing previous-load-crash dialog: $marker")
+        showCrashDialog(L.t("Letztes ROM-Laden ist abgestürzt",
+            "Previous ROM load crashed"), marker)
+    }
+    private fun showCrashDialog(title: String, extra: String? = null) {
+        val tail = AppLog.tailLines(45)
+        val msg = (extra?.let { "$it\n\n" } ?: "") +
+            L.t("Die App ist noch offen — nur der Core-Prozess ist gestorben. " +
+                "Bitte Log kopieren/teilen und schicken:\n\n",
+                "The app is still open — only the core process died. " +
+                "Please copy/share the log and send it:\n\n") + tail
+        AlertDialog.Builder(this).setTitle("💥 $title").setMessage(msg)
+            .setPositiveButton("OK") { _, _ ->
+                AppLog.clearLoadCrash(); crashDialogShown = false }
+            .setNegativeButton(L.t("📋 Log kopieren", "📋 Copy log")) { _, _ ->
+                shareLog(); AppLog.clearLoadCrash(); crashDialogShown = false }
+            .setNeutralButton(L.t("📤 Log teilen", "📤 Share log")) { _, _ ->
+                shareLog(); AppLog.clearLoadCrash(); crashDialogShown = false }
+            .setOnCancelListener { AppLog.clearLoadCrash(); crashDialogShown = false }
+            .show()
     }
     private fun shareLog() {
         val text = logText()
@@ -345,7 +391,7 @@ class MainActivity : Activity() {
         runCatching { startActivity(Intent.createChooser(send, "Log")) }
             .onFailure { toast(L.t("Log in Zwischenablage kopiert", "Log copied to clipboard")) }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.6.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.7.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .m64 Import/Export, Video-Export (MP4).\nCore: Mupen64Plus-Next GLES3 (libretro).\n" +
@@ -486,31 +532,74 @@ class MainActivity : Activity() {
             }.show()
     }
     private fun loadRom(file: File, name: String) {
-        try { loadRomInner(file, name) } catch (t: Throwable) {
-            romLoaded = false
-            romError(L.t("ROM laden fehlgeschlagen", "Failed to load ROM"),
-                t.toString() + "\n\n" + L.t(
-                    "Tipp: Safe/Software-Modus im ☰-Menü einschalten und erneut laden.",
-                    "Tip: enable Safe/software mode in the ☰ menu and load again."))
-        }
-    }
-    private fun loadRomInner(file: File, name: String) {
+        if (loading) return
         pause()
+        loading = true; crashDialogShown = false
+        // Durable marker BEFORE touching the core: if the process dies
+        // during load, the next start shows the log instead of silence.
+        AppLog.markLoadStart("rom=$name software=$softwareMode file=${file.name}")
+        val progress = ProgressDialog(this).apply {
+            setMessage(L.t("ROM wird geladen… (Core läuft in eigenem Prozess)",
+                "Loading ROM… (core runs in its own process)"))
+            setCancelable(false); show()
+        }
+        Thread {
+            var failure: Pair<String, String>? = null
+            var died = false
+            try {
+                failure = loadRomInner(file, name)
+                died = Native.coreDied
+            } catch (t: Throwable) {
+                AppLog.log("loadRom exception: $t")
+                failure = L.t("ROM laden fehlgeschlagen", "Failed to load ROM") to t.toString()
+                died = Native.coreDied
+            }
+            runOnUiThread {
+                runCatching { progress.dismiss() }
+                loading = false
+                when {
+                    died -> {
+                        // Core process crashed, UI survived: show log NOW.
+                        romLoaded = false; playing = false; updateLabels()
+                        AppLog.log("core died during load; showing crash dialog")
+                        crashDialogShown = true
+                        showCrashDialog(L.t("Core beim ROM-Laden abgestürzt",
+                            "Core crashed while loading ROM"))
+                        // marker cleared by dialog buttons
+                    }
+                    failure != null -> {
+                        AppLog.markLoadDone("failed: ${failure.first}")
+                        romLoaded = false
+                        romError(failure.first, failure.second)
+                    }
+                    else -> {
+                        AppLog.markLoadDone("ok rom=$name software=$softwareMode")
+                        toast(L.t("ROM geladen: $name" +
+                            if (softwareMode) " (Safe-Modus: kein Ton, langsamer)" else "",
+                            "ROM loaded: $name" +
+                            if (softwareMode) " (safe mode: no sound, slower)" else ""))
+                        refresh()
+                    }
+                }
+            }
+        }.start()
+    }
+    /** Background thread. Returns null on success, (title,msg) on failure. */
+    private fun loadRomInner(file: File, name: String): Pair<String, String>? {
         if (!Native.ensureLoaded()) {
-            romError(L.t("Native Lib lädt nicht", "Native library failed to load"),
-                Native.loadError ?: "?"); return
+            return L.t("Core-Prozess startet nicht", "Core process failed to start") to
+                (Native.loadError ?: "?")
         }
         if (!File(corePath()).exists()) {
-            romError(L.t("Core fehlt", "Core missing"), corePath()); return
+            return L.t("Core fehlt", "Core missing") to corePath()
         }
         val normalized = runCatching { normalizeRom(file.readBytes()) }.getOrNull()
         if (normalized == null) {
             val head = runCatching { file.readBytes().take(4)
                 .joinToString(" ") { "%02X".format(it.toInt() and 0xFF) } }.getOrDefault("?")
-            romError(L.t("Keine gültige N64-ROM", "Not a valid N64 ROM"),
+            return L.t("Keine gültige N64-ROM", "Not a valid N64 ROM") to
                 L.t("Header: $head\nErwartet z64/v64/n64-Magic. Ist die Datei eine N64-ROM (.z64/.v64/.n64)?",
-                    "Header: $head\nExpected z64/v64/n64 magic. Is this an N64 ROM (.z64/.v64/.n64)?"))
-            return
+                    "Header: $head\nExpected z64/v64/n64 magic. Is this an N64 ROM (.z64/.v64/.n64)?")
         }
         val z64 = File(filesDir, "rom.z64")
         if (file.absolutePath != z64.absolutePath) z64.writeBytes(normalized)
@@ -518,34 +607,36 @@ class MainActivity : Activity() {
         File(filesDir, "save").mkdirs()
         var ok = Native.init(corePath(), z64.absolutePath, filesDir.absolutePath, softwareMode)
         if (!ok && !softwareMode) {
-            // Hardware mode failed: retry once in safe/software mode.
+            // Hardware mode failed (or its process died): retry once safe.
+            // Native.init rebinds a fresh :core process if needed.
             Native.nativeLog("HW init failed (${Native.lastError()}), auto-retry safe mode")
             softwareMode = true
             getSharedPreferences("settings", MODE_PRIVATE).edit()
                 .putBoolean("software", true).apply()
             ok = Native.init(corePath(), z64.absolutePath, filesDir.absolutePath, true)
-            if (ok) toast(L.t("Safe-Modus automatisch aktiviert", "Safe mode auto-enabled"))
         }
-        if (ok) {
-            romLoaded = true; movie.romName = name; frame = 0
-            snapshots.clear()
-            // v0.6: NO serialize/unserialize during load. A Mupen64Plus-Next
-            // state is ~16.8 MB and serialising right after load was a
-            // crash/OOM suspect. Run 2 frames, reset to clean frame 0,
-            // show one preview frame; seekTo(0) resets again.
-            Native.runFrame(0, 0, 0); Native.runFrame(0, 0, 0)
-            Native.reset()
-            Native.runFrame(movie.buttons(0), movie.stickX(0), movie.stickY(0))
-            Native.nativeLog("load ok, preview frame shown, frame=0")
-            audioTrack?.release(); audioTrack = null; audioRate = 0; discardAudio()
-            toast(L.t("ROM geladen: $name", "ROM loaded: $name")); refresh()
-        } else {
+        if (!ok) {
+            return L.t("ROM laden fehlgeschlagen", "Failed to load ROM") to
+                (Native.lastError() + "\n\n" + L.t(
+                    "Tipp: Safe/Software-Modus im ☰-Menü einschalten und erneut laden. Log: ☰ → 📋 Log teilen/kopieren",
+                    "Tip: enable Safe/software mode in the ☰ menu and load again. Log: ☰ → 📋 Share/copy log"))
+        }
+        romLoaded = true; movie.romName = name; frame = 0
+        snapshots.clear()
+        // NO serialize/unserialize during load (state ~16.8 MB). Run 2
+        // frames, reset to clean frame 0, show one preview frame. If the
+        // core dies here, Native.coreDied is set and loadRom shows the log.
+        Native.runFrame(0, 0, 0); Native.runFrame(0, 0, 0)
+        Native.reset()
+        Native.runFrame(movie.buttons(0), movie.stickX(0), movie.stickY(0))
+        if (Native.coreDied) {
             romLoaded = false
-            romError(L.t("ROM laden fehlgeschlagen", "Failed to load ROM"),
-                Native.lastError() + "\n\n" + L.t(
-                    "Tipp: Safe/Software-Modus im ☰-Menü einschalten und erneut laden.",
-                    "Tip: enable Safe/software mode in the ☰ menu and load again."))
+            return L.t("Core abgestürzt", "Core crashed") to (Native.loadError ?: "")
         }
+        Native.nativeLog("load ok, preview frame shown, frame=0")
+        runOnUiThread { audioTrack?.release(); audioTrack = null; audioRate = 0 }
+        discardAudio()
+        return null
     }
     private fun snapshotAt(f: Int) {
         Native.serialize()?.let { snapshots[f] = it }
@@ -613,8 +704,7 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         if (romLoaded) {
-            val infoArr = Native.frameInfo(); val w = infoArr[0]; val h = infoArr[1]
-            val pixels = Native.getFrame()
+            val (w, h, pixels) = Native.frameSnapshot()
             if (pixels.size == w * h && w > 0) {
                 val bmp = game.bitmap?.takeIf { it.width == w && it.height == h }
                     ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)

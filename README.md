@@ -5,19 +5,23 @@ frame, edit inputs (buttons + analog stick) in a piano roll, and save
 your movie. Sister project of
 [android-snes-tas](https://github.com/Frozican/android-snes-tas).
 
-## Features (v0.6)
+## Features (v0.7)
 - Load a ROM via file picker (your own `.n64`/`.z64`/`.v64`, copied internally).
   Byte order is detected from the ROM magic (not the extension — a `.n64`
   file can contain v64 data) and normalised to z64 before loading
+- **Core runs in its own process (`:core`)** since v0.7: a native crash
+  during ROM load kills only the core process, the app stays open and
+  shows the log in a dialog (copy/share) instead of closing silently
 - **Safe/software mode is the default** (☰ menu to switch): Angrylion
-  software RDP + cxd4 RSP + cached interpreter, no EGL/GLES and no dynarec.
-  Hardware GLideN64 is opt-in; if it fails to load, the app auto-retries
-  in safe mode. v0.6 also fixes wrong libretro environment command
-  numbers, invalid core-option values, EGL config/proc-address fallbacks
-  for Xclipse/Mali drivers, and removes serialize-on-load (a state is
-  ~16.8 MB; snapshots are capped at 3)
-- **Log export** (☰ → 📋 Share/copy log): detailed core/EGL log for
-  diagnosing ROM-load problems on a specific phone
+  software RDP (single-threaded) + cxd4 RSP + **pure interpreter**, no
+  EGL/GLES, no dynarec, **no core audio**, no controller pak — the safest
+  possible configuration for loading; it is slower and silent, hardware
+  GLideN64 mode (opt-in) has sound and full speed. If hardware mode fails
+  or crashes, the app auto-retries in safe mode
+- **Crash-proof log** (☰ → 📋 Share/copy log): every line is flushed and
+  fsynced to `n64tas.log`, a native signal handler records the fatal
+  signal, and a durable load marker makes the next app start show the log
+  tail if the previous load died
 - Play/pause, frame advance, rewind (−60 frames), reset/seek
 - Speed 0.25× / 0.5× / 1× / 2× / 4×
 - REC mode (on-screen gamepad + analog stick pad, inputs recorded per
@@ -47,7 +51,7 @@ your movie. Sister project of
 - Sound (AudioTrack, toggle in menu), app icon
 - **Language switch German/English** in the menu settings (persistent,
   default German)
-- Movie autosave; ROM + movie are restored on startup
+- Movie autosave; startup never auto-loads a ROM (no crash loops)
 
 ## Limitations
 - 1 controller only, NTSC assumption (60 fps)

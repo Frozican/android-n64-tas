@@ -14,6 +14,8 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <signal.h>
+#include <fcntl.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 static void flog(const char*fmt,...);
@@ -70,15 +72,51 @@ static void flog(const char*fmt,...){
     char buf[1024]; va_list ap; va_start(ap,fmt);
     vsnprintf(buf,sizeof buf,fmt,ap); va_end(ap);
     __android_log_print(ANDROID_LOG_INFO,"n64tas","%s",buf);
-    if(log_file){ fprintf(log_file,"%s\n",buf); fflush(log_file); }
+    if(log_file){ fprintf(log_file,"%s\n",buf); fflush(log_file);
+        fsync(fileno(log_file)); } // survive native crash: every line durable
+}
+
+// Native crash handler: write the fatal signal to the log file with
+// async-signal-safe write(), fsync, then re-raise so the process dies
+// normally (the UI process survives and shows this log).
+static int crash_log_fd=-1;
+static void crash_handler(int sig,siginfo_t*info,void*uc){
+    (void)uc;
+    if(crash_log_fd>=0){
+        char buf[256]; int n=0;
+        const char*pre="FATAL native crash signal=";
+        while(pre[n]){ buf[n]=pre[n]; n++; }
+        buf[n++]='0'+(sig/10)%10; buf[n++]='0'+sig%10;
+        const char*mid=" addr=0x"; int i=0; while(mid[i]) buf[n++]=mid[i++];
+        uintptr_t a=(uintptr_t)(info?info->si_addr:NULL);
+        for(int sh=60;sh>=0;sh-=4){ int d=(a>>sh)&0xF; buf[n++]=d<10?'0'+d:'a'+d-10; }
+        buf[n++]='\n';
+        ssize_t w=write(crash_log_fd,buf,n); (void)w;
+        fsync(crash_log_fd);
+    }
+    signal(sig,SIG_DFL);
+    raise(sig);
+    _exit(128+sig);
+}
+static void install_crash_handler(const char*path){
+    if(crash_log_fd>=0) close(crash_log_fd);
+    crash_log_fd=open(path,O_WRONLY|O_APPEND|O_CREAT,0666);
+    struct sigaction sa; memset(&sa,0,sizeof sa);
+    sa.sa_sigaction=crash_handler; sa.sa_flags=SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV,&sa,NULL); sigaction(SIGABRT,&sa,NULL);
+    sigaction(SIGBUS,&sa,NULL);  sigaction(SIGILL,&sa,NULL);
+    sigaction(SIGFPE,&sa,NULL);
 }
 static void log_open(void){
     if(log_file){ fclose(log_file); log_file=NULL; }
     char path[700]; snprintf(path,sizeof path,"%s/n64tas.log",sysdir);
-    log_file=fopen(path,"w");
-    flog("=== N64 TAS v0.6 log, pid=%d tid=%ld ===",(int)getpid(),(long)syscall(186));
+    log_file=fopen(path,"a"); // append: never destroy the crash log
+    flog("=== N64 TAS v0.7 core log, pid=%d tid=%ld ===",(int)getpid(),(long)syscall(186));
+    install_crash_handler(path);
 }
 static bool core_initialized=false, game_loaded=false, software_mode=false;
+static bool audio_enabled=true; // v0.7: false in safe mode (no audio initially)
 static long frames_run=0;
 static void *rom_buf=NULL;
 #define HW_W 640
@@ -200,7 +238,7 @@ static const char* core_option(const char*key){
     const char*v=NULL;
     if(!strcmp(key,"mupen64plus-rdp-plugin")) v=software_mode?"angrylion":"gliden64";
     else if(!strcmp(key,"mupen64plus-rsp-plugin")) v=software_mode?"cxd4":"hle";
-    else if(!strcmp(key,"mupen64plus-cpucore")) v=software_mode?"cached_interpreter":"dynamic_recompiler";
+    else if(!strcmp(key,"mupen64plus-cpucore")) v=software_mode?"pure_interpreter":"dynamic_recompiler"; // v0.7: safest, no dynarec/cached interp in safe mode
     else if(!strcmp(key,"mupen64plus-43screensize")) v="320x240";
     else if(!strcmp(key,"mupen64plus-169screensize")) v="640x360";
     else if(!strcmp(key,"mupen64plus-EnableFBEmulation")) v="True";
@@ -215,10 +253,10 @@ static const char* core_option(const char*key){
     else if(!strcmp(key,"mupen64plus-Framerate")) v="Original";
     else if(!strcmp(key,"mupen64plus-astick-deadzone")) v="0";
     else if(!strcmp(key,"mupen64plus-astick-sensitivity")) v="100";
-    else if(!strcmp(key,"mupen64plus-angrylion-multithread")) v="all threads";
-    else if(!strcmp(key,"mupen64plus-angrylion-sync")) v="Low";
+    else if(!strcmp(key,"mupen64plus-angrylion-multithread")) v=software_mode?"1":"all threads"; // v0.7: single thread in safe mode
+    else if(!strcmp(key,"mupen64plus-angrylion-sync")) v=software_mode?"High":"Low";
     else if(!strcmp(key,"mupen64plus-angrylion-overscan")) v="enabled";
-    else if(!strcmp(key,"mupen64plus-pak1")) v="memory";
+    else if(!strcmp(key,"mupen64plus-pak1")) v=software_mode?"none":"memory"; // v0.7: no pak file IO in safe mode
     else if(!strcmp(key,"mupen64plus-pak2")) v="none";
     else if(!strcmp(key,"mupen64plus-pak3")) v="none";
     else if(!strcmp(key,"mupen64plus-pak4")) v="none";
@@ -270,7 +308,8 @@ static bool env_cb(unsigned cmd, void *data){
             if(hw_context_reset){ flog("calling context_reset"); hw_context_reset(); flog("context_reset done"); }
             return true; }
         case 15: { struct variable*v=(struct variable*)data; // GET_VARIABLE
-            v->value=core_option(v->key); return true; }
+            v->value=core_option(v->key);
+            return v->value!=NULL; } // unknown option: false, never true+NULL
         case 16: return true; // SET_VARIABLES
         case 17: *(bool*)data=false; return true; // GET_VARIABLE_UPDATE
         case 18: return true; // SET_SUPPORT_NO_GAME
@@ -297,7 +336,7 @@ static bool env_cb(unsigned cmd, void *data){
         case 0x10000|40: return false; // GET_CURRENT_SOFTWARE_FRAMEBUFFER
         case 0x10000|42: return true; // SET_SUPPORT_ACHIEVEMENTS
         case 0x10000|44: return true; // SET_HW_SHARED_CONTEXT
-        case 0x10000|47: *(int*)data=1|2; return true; // GET_AUDIO_VIDEO_ENABLE
+        case 0x10000|47: *(int*)data=audio_enabled?(1|2):(1|8); flog("GET_AUDIO_VIDEO_ENABLE audio=%d",audio_enabled); return true; // video | (audio or HARD_DISABLE_AUDIO)
         case 0x10000|49: *(bool*)data=false; return true; // GET_FASTFORWARDING
         case 0x10000|50: *(float*)data=60.0f; return true; // GET_TARGET_REFRESH_RATE
         default: flog("env cmd %u unhandled -> false",cmd); return false;
@@ -362,14 +401,14 @@ static int16_t state_cb(unsigned port,unsigned device,unsigned index,unsigned id
     }
     return 0;
 }
-JNIEXPORT void JNICALL Java_de_frozican_n64tas_Native_nativeLog(JNIEnv*env,jobject thiz,jstring msg){
+JNIEXPORT void JNICALL Java_de_frozican_n64tas_NativeLocal_nativeLog(JNIEnv*env,jobject thiz,jstring msg){
     const char*m=(*env)->GetStringUTFChars(env,msg,NULL);
     if(m){ flog("[app] %s",m); (*env)->ReleaseStringUTFChars(env,msg,m); }
 }
-JNIEXPORT jstring JNICALL Java_de_frozican_n64tas_Native_lastError(JNIEnv*env,jobject thiz){
+JNIEXPORT jstring JNICALL Java_de_frozican_n64tas_NativeLocal_lastError(JNIEnv*env,jobject thiz){
     return (*env)->NewStringUTF(env,last_error);
 }
-JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobject thiz,jstring corePath,jstring romPath,jstring dir,jboolean software){
+JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_NativeLocal_init(JNIEnv*env,jobject thiz,jstring corePath,jstring romPath,jstring dir,jboolean software){
     const char*cp=(*env)->GetStringUTFChars(env,corePath,NULL);
     const char*rp=(*env)->GetStringUTFChars(env,romPath,NULL);
     const char*dp=(*env)->GetStringUTFChars(env,dir,NULL);
@@ -377,6 +416,7 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_init(JNIEnv*env,jobjec
     snprintf(savedir,sizeof savedir,"%s/save",sysdir);
     mkdir(sysdir,0777); mkdir(savedir,0777);
     software_mode=(software==JNI_TRUE);
+    audio_enabled=!software_mode;
     last_error[0]=0;
     log_open();
     flog("init core=%s rom=%s dir=%s software=%d",cp,rp,dp,(int)software_mode);
@@ -452,25 +492,25 @@ fail:
     (*env)->ReleaseStringUTFChars(env,dir,dp);
     return JNI_FALSE;
 }
-JNIEXPORT void JNICALL Java_de_frozican_n64tas_Native_runFrame(JNIEnv*env,jobject thiz,jint btn,jint sx,jint sy){
+JNIEXPORT void JNICALL Java_de_frozican_n64tas_NativeLocal_runFrame(JNIEnv*env,jobject thiz,jint btn,jint sx,jint sy){
     buttons=btn; stick_x=sx; stick_y=sy;
     if(!game_loaded) return;
     if(hw_active && !egl_make_current()) return;
-    if(frames_run<5) flog("retro_run frame %ld...",frames_run);
+    if(frames_run<10) flog("retro_run frame %ld...",frames_run);
     if(p_run){ p_run(); frames_run++; }
-    if(frames_run<=5) flog("retro_run done, fb %dx%d",fb_w,fb_h);
+    if(frames_run<=10) flog("retro_run done, fb %dx%d",fb_w,fb_h);
 }
-JNIEXPORT void JNICALL Java_de_frozican_n64tas_Native_reset(JNIEnv*env,jobject thiz){
+JNIEXPORT void JNICALL Java_de_frozican_n64tas_NativeLocal_reset(JNIEnv*env,jobject thiz){
     if(game_loaded && p_reset && (!hw_active || egl_make_current())){
         flog("retro_reset"); p_reset(); frames_run++; }
 }
-JNIEXPORT jint JNICALL Java_de_frozican_n64tas_Native_audioRate(JNIEnv*env,jobject thiz){
+JNIEXPORT jint JNICALL Java_de_frozican_n64tas_NativeLocal_audioRate(JNIEnv*env,jobject thiz){
     if(!p_av_info) return 44100;
     struct av_info av; memset(&av,0,sizeof av); p_av_info(&av);
     int r=(int)(av.timing.sample_rate+0.5);
     return r>0?r:44100;
 }
-JNIEXPORT jshortArray JNICALL Java_de_frozican_n64tas_Native_getAudio(JNIEnv*env,jobject thiz){
+JNIEXPORT jshortArray JNICALL Java_de_frozican_n64tas_NativeLocal_getAudio(JNIEnv*env,jobject thiz){
     jshortArray a=(*env)->NewShortArray(env,audio_len);
     if(audio_len>0){
         int first=AUDIO_CAP-audio_head; if(first>audio_len)first=audio_len;
@@ -480,16 +520,16 @@ JNIEXPORT jshortArray JNICALL Java_de_frozican_n64tas_Native_getAudio(JNIEnv*env
     audio_head=0; audio_len=0;
     return a;
 }
-JNIEXPORT jintArray JNICALL Java_de_frozican_n64tas_Native_frameInfo(JNIEnv*env,jobject thiz){
+JNIEXPORT jintArray JNICALL Java_de_frozican_n64tas_NativeLocal_frameInfo(JNIEnv*env,jobject thiz){
     jintArray a=(*env)->NewIntArray(env,2); jint v[2]={fb_w,fb_h};
     (*env)->SetIntArrayRegion(env,a,0,2,v); return a;
 }
-JNIEXPORT jintArray JNICALL Java_de_frozican_n64tas_Native_getFrame(JNIEnv*env,jobject thiz){
+JNIEXPORT jintArray JNICALL Java_de_frozican_n64tas_NativeLocal_getFrame(JNIEnv*env,jobject thiz){
     if(!fb) return (*env)->NewIntArray(env,0);
     jintArray a=(*env)->NewIntArray(env,fb_w*fb_h);
     (*env)->SetIntArrayRegion(env,a,0,fb_w*fb_h,(jint*)fb); return a;
 }
-JNIEXPORT jbyteArray JNICALL Java_de_frozican_n64tas_Native_serialize(JNIEnv*env,jobject thiz){
+JNIEXPORT jbyteArray JNICALL Java_de_frozican_n64tas_NativeLocal_serialize(JNIEnv*env,jobject thiz){
     // Never serialize before the first frame ran: Mupen64Plus-Next can
     // crash serialising a freshly loaded, never-run game (v0.3 bug).
     if(!game_loaded||frames_run<1){ snprintf(last_error,sizeof last_error,"serialize before first frame"); return NULL; }
@@ -500,7 +540,7 @@ JNIEXPORT jbyteArray JNICALL Java_de_frozican_n64tas_Native_serialize(JNIEnv*env
     jbyteArray a=(*env)->NewByteArray(env,sz);
     (*env)->SetByteArrayRegion(env,a,0,sz,buf); free(buf); return a;
 }
-JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_unserialize(JNIEnv*env,jobject thiz,jbyteArray data){
+JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_NativeLocal_unserialize(JNIEnv*env,jobject thiz,jbyteArray data){
     if(!game_loaded||!p_unserialize||!data||(hw_active&&!egl_make_current())) return JNI_FALSE;
     jsize sz=(*env)->GetArrayLength(env,data);
     if(p_ser_size && (size_t)sz!=p_ser_size()){
@@ -509,13 +549,13 @@ JNIEXPORT jboolean JNICALL Java_de_frozican_n64tas_Native_unserialize(JNIEnv*env
     void*buf=malloc(sz); (*env)->GetByteArrayRegion(env,data,0,sz,buf);
     bool ok=p_unserialize(buf,sz); free(buf); return ok?JNI_TRUE:JNI_FALSE;
 }
-JNIEXPORT jbyteArray JNICALL Java_de_frozican_n64tas_Native_readRam(JNIEnv*env,jobject thiz,jint addr,jint len){
+JNIEXPORT jbyteArray JNICALL Java_de_frozican_n64tas_NativeLocal_readRam(JNIEnv*env,jobject thiz,jint addr,jint len){
     if(!p_mem_data) return NULL;
     uint8_t*mem=p_mem_data(2); size_t msz=p_mem_size?p_mem_size(2):0;
     if(!mem||addr<0||(size_t)(addr+len)>msz) return NULL;
     jbyteArray a=(*env)->NewByteArray(env,len);
     (*env)->SetByteArrayRegion(env,a,0,len,(jbyte*)(mem+addr)); return a;
 }
-JNIEXPORT jint JNICALL Java_de_frozican_n64tas_Native_ramSize(JNIEnv*env,jobject thiz){
+JNIEXPORT jint JNICALL Java_de_frozican_n64tas_NativeLocal_ramSize(JNIEnv*env,jobject thiz){
     return p_mem_size?(jint)p_mem_size(2):0;
 }

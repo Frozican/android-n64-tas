@@ -104,8 +104,7 @@ class VideoExporter(
             for (f in 0 until total) {
                 if (cancelled.get()) return false
                 Native.runFrame(movie.buttons(f), movie.stickX(f), movie.stickY(f))
-                val infoArr = Native.frameInfo(); val sw = infoArr[0]; val sh = infoArr[1]
-                val pixels = Native.getFrame()
+                val (sw, sh, pixels) = Native.frameSnapshot()
                 val yuv = argbToI420(pixels, sw, sh)
                 // queue video
                 val vIdx = vCodec.dequeueInputBuffer(10_000)
