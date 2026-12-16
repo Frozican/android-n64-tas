@@ -62,6 +62,14 @@ object Native {
     private var appCtx: Context? = null
     @Volatile private var binder: IBinder? = null
     @Volatile private var binding = false
+    @Volatile private var boundOnce = false
+    // v0.9 anti-restart-loop: BIND_AUTO_CREATE makes Android restart a
+    // crashed :core process forever while the binding is held (v0.8:
+    // onCreate died -> restart -> died -> ...). On death we unbind, and
+    // rebinds are rate-limited with exponential backoff + a hard cap on
+    // consecutive failures; a successful PING resets the counter.
+    @Volatile private var consecutiveDeaths = 0
+    @Volatile private var nextBindAtMs = 0L
     private var boundLatch = CountDownLatch(1)
     private var lastErrorCache = ""
     private var filesDirPath = ""
@@ -70,7 +78,7 @@ object Native {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            binder = service; binding = false
+            binder = service; binding = false; boundOnce = true
             AppLog.log("core service connected")
             runCatching {
                 service?.linkToDeath({
@@ -102,38 +110,107 @@ object Native {
         startBind()
     }
 
-    private fun startBind() {
-        val ctx = appCtx ?: return
-        if (binder?.isBinderAlive == true || binding) return
+    private fun startBind(): Boolean {
+        val ctx = appCtx ?: return false
+        if (binder?.isBinderAlive == true) return true
+        if (binding) return true
+        val now = System.currentTimeMillis()
+        if (now < nextBindAtMs) {
+            AppLog.log("bindService(:core) skipped: backoff ${nextBindAtMs - now}ms deaths=$consecutiveDeaths")
+            return false
+        }
+        if (consecutiveDeaths >= 5) {
+            // Hard cap: only an explicit user ROM load after a cooldown
+            // (ensureLoaded resets via tryResetDeathCap) may retry.
+            AppLog.log("bindService(:core) skipped: death cap reached ($consecutiveDeaths)")
+            return false
+        }
         binding = true
         boundLatch = CountDownLatch(1)
         val intent = Intent(ctx, CoreService::class.java)
         val ok = runCatching {
             ctx.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
+        if (ok) boundOnce = true
         AppLog.log("bindService(:core) -> $ok")
         if (!ok) { binding = false; boundLatch.countDown() }
+        return ok
+    }
+
+    private fun unbindQuietly() {
+        // Dropping the binding is what stops Android from auto-restarting
+        // the crashed :core process in a loop.
+        if (!boundOnce) return
+        boundOnce = false; binding = false
+        runCatching { appCtx?.unbindService(connection) }
+            .onFailure { AppLog.log("unbindService(:core): $it") }
     }
 
     private fun handleDeath() {
         val wasAlive = !coreDied
         coreDied = true
         binder = null
+        consecutiveDeaths++
+        val backoffMs = minOf(30_000L, 1_000L shl minOf(consecutiveDeaths - 1, 5))
+        nextBindAtMs = System.currentTimeMillis() + backoffMs
+        AppLog.log("core death #$consecutiveDeaths, unbinding, backoff ${backoffMs}ms")
+        unbindQuietly()
+        boundLatch.countDown()
         loadError = "Core-Prozess abgestürzt (native Crash beim Laden/Ausführen)"
         if (wasAlive) runCatching { onCoreDied?.invoke() }
+    }
+
+    /** Explicit user action (ROM load): allow retrying after the cap. */
+    fun resetDeathCap() {
+        if (consecutiveDeaths >= 5) {
+            AppLog.log("core death cap reset by explicit load")
+            consecutiveDeaths = 0; nextBindAtMs = 0L
+        }
     }
 
     /** Wait (max 5 s) for the :core process. Call from a background thread. */
     fun ensureLoaded(): Boolean {
         if (local) return NativeLocal.ensureLoaded()
-        if (binder?.isBinderAlive == true) { loadError = null; return true }
-        startBind()
+        if (binder?.isBinderAlive == true && pingCore()) { loadError = null; return true }
+        if (!startBind()) {
+            loadError = "Core-Service (:core) nicht erreichbar (Crash-Schutz/Backoff)"
+            AppLog.log("ensureLoaded(core process) -> false (no bind)")
+            return false
+        }
         runCatching { boundLatch.await(5, TimeUnit.SECONDS) }
-        val ok = binder?.isBinderAlive == true
-        if (ok) { coreDied = false; loadError = null }
-        else loadError = "Core-Service (:core) nicht erreichbar"
+        // PING proves the process survived onCreate (v0.8 died there,
+        // before onServiceConnected ever fired).
+        val ok = binder?.isBinderAlive == true && pingCore()
+        if (ok) { coreDied = false; consecutiveDeaths = 0; nextBindAtMs = 0L; loadError = null }
+        else {
+            loadError = "Core-Service (:core) nicht erreichbar"
+            if (!coreDied) handleDeath() // unbind: stop auto-restart loop
+        }
         AppLog.log("ensureLoaded(core process) -> $ok")
         return ok
+    }
+
+    /** Fallback-core retry: wait out the death backoff (cap 5 s), then bind. */
+    fun ensureLoadedAfterDeath(): Boolean {
+        val wait = nextBindAtMs - System.currentTimeMillis()
+        if (wait > 0) runCatching { Thread.sleep(minOf(wait, 5_000L)) }
+        return ensureLoaded()
+    }
+
+    private fun pingCore(): Boolean {
+        val b = binder ?: return false
+        if (!b.isBinderAlive) return false
+        val data = Parcel.obtain(); val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(CoreProto.DESCRIPTOR)
+            b.transact(CoreProto.PING, data, reply, 0)
+            reply.readException()
+            val pid = reply.readInt()
+            AppLog.log("core PING -> pid=$pid")
+            pid > 0
+        } catch (t: Throwable) {
+            AppLog.log("core PING failed: $t"); false
+        } finally { data.recycle(); reply.recycle() }
     }
 
     private fun transact(code: Int, fill: (Parcel) -> Unit, read: (Parcel) -> Unit): Boolean {

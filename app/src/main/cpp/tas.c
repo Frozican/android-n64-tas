@@ -12,7 +12,6 @@
 #include <android/log.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -114,10 +113,13 @@ static void install_crash_handler(const char*path){
     struct sigaction sa; memset(&sa,0,sizeof sa);
     sa.sa_sigaction=crash_handler; sa.sa_flags=SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
+    // v0.9: ONLY the classic fatal signals. No SIGSYS handler: SIGSYS
+    // is how Android's seccomp filter reports a blocked syscall, and
+    // catching/re-raising it turned a blocked call into a process
+    // death loop. No SIGTRAP/SIGSTKFLT either (debugger/runtime use).
     sigaction(SIGSEGV,&sa,NULL); sigaction(SIGABRT,&sa,NULL);
     sigaction(SIGBUS,&sa,NULL);  sigaction(SIGILL,&sa,NULL);
-    sigaction(SIGFPE,&sa,NULL);  sigaction(SIGTRAP,&sa,NULL);
-    sigaction(SIGSYS,&sa,NULL);  sigaction(SIGSTKFLT,&sa,NULL);
+    sigaction(SIGFPE,&sa,NULL);
 }
 static void log_open(void){
     char path[700]; snprintf(path,sizeof path,"%s/n64tas.log",sysdir);
@@ -126,8 +128,15 @@ static void log_open(void){
     // Handler BEFORE anything core-related, and before first log line
     // that could be the last one.
     install_crash_handler(path);
-    flog("=== N64 TAS v0.8 core log, pid=%d tid=%ld log_fd=%d path=%s ===",
-        (int)getpid(),(long)syscall(186),log_fd,path);
+    // v0.9 ROOT CAUSE of the v0.8 death loop: this line used a raw
+    // syscall with a hardcoded number, 186. That is gettid on x86_64,
+    // but on arm64 (the user's phone) 186 is kexec_load, which
+    // Android's app seccomp filter blocks with SIGSYS -> FATAL ->
+    // :core died in onCreate before any ROM load, and BIND_AUTO_CREATE
+    // restarted it forever. Never use raw syscall numbers; gettid()
+    // is a plain bionic wrapper.
+    flog("=== N64 TAS v0.9 core log, pid=%d tid=%d log_fd=%d path=%s ===",
+        (int)getpid(),(int)gettid(),log_fd,path);
     if(log_fd<0) __android_log_print(ANDROID_LOG_ERROR,"n64tas","cannot open log %s",path);
 }
 static bool core_initialized=false, game_loaded=false, software_mode=false;

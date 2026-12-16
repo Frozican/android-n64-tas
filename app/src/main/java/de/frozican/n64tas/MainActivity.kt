@@ -107,7 +107,7 @@ class MainActivity : Activity() {
         AppLog.installCrashHandler("ui")
         val prevCrash = AppLog.previousLoadCrash()
         if (prevCrash == null) AppLog.rotate() // keep crash log intact otherwise
-        AppLog.log("MainActivity onCreate v0.8 prevLoadCrash=$prevCrash")
+        AppLog.log("MainActivity onCreate v0.9 prevLoadCrash=$prevCrash")
         Native.onCoreDied = { runOnUiThread { onCoreDied() } }
         Native.bind(this) // core runs in :core process; bind early
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
@@ -586,7 +586,8 @@ class MainActivity : Activity() {
     }
     /** Background thread. Returns null on success, (title,msg) on failure. */
     private fun loadRomInner(file: File, name: String): Pair<String, String>? {
-        if (!Native.ensureLoaded()) {
+        Native.resetDeathCap() // explicit user load may retry after cap
+        if (!Native.ensureLoadedAfterDeath()) {
             return L.t("Core-Prozess startet nicht", "Core process failed to start") to
                 (Native.loadError ?: "?")
         }
@@ -619,8 +620,8 @@ class MainActivity : Activity() {
             if (ok) { AppLog.log("core OK: $candidate"); break }
             val step = runCatching { File(filesDir, "last_step.txt").readText() }.getOrDefault("?")
             AppLog.log("core FAILED/died: $candidate died=${Native.coreDied} last_step=$step err=${Native.lastError()} -> next candidate")
-            // Fresh :core process for the next core (transact rebinds).
-            Native.ensureLoaded()
+            // Fresh :core process for the next core (waits out backoff).
+            Native.ensureLoadedAfterDeath()
         }
         if (!ok) {
             return L.t("ROM laden fehlgeschlagen", "Failed to load ROM") to
