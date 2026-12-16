@@ -1,7 +1,19 @@
 package de.frozican.n64tas
 
 object Native {
-    init { System.loadLibrary("tas") }
+    // Lazy + defensive: loading libtas must never crash app startup.
+    // It is only loaded when the user explicitly loads a ROM.
+    var loadError: String? = null
+        private set
+    private var loaded = false
+    fun ensureLoaded(): Boolean {
+        if (loaded) return true
+        return try {
+            System.loadLibrary("tas"); loaded = true; loadError = null; true
+        } catch (t: Throwable) {
+            loadError = t.toString(); false
+        }
+    }
     external fun init(corePath: String, romPath: String, dir: String, software: Boolean): Boolean
     /** buttons = 14-bit N64 mask, stick X/Y -128..127 (Y up-positive). */
     external fun runFrame(buttons: Int, stickX: Int, stickY: Int)

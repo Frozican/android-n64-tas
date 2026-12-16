@@ -167,15 +167,29 @@ class MainActivity : Activity() {
             (resources.displayMetrics.widthPixels * 0.78).toInt(), -1, Gravity.START))
         drawer.post { drawer.translationX = -drawer.width.toFloat(); drawer.visibility = View.GONE }
         setContentView(frameLayout)
-        // restore previous ROM + movie if present
-        val movieFile = File(filesDir, "autosave.json")
-        if (movieFile.exists()) runCatching { movie.loadJson(movieFile.readText()) }
-        val romFile = listOf(File(filesDir, "rom.z64"), File(filesDir, "rom.n64"),
-            File(filesDir, "rom.v64")).firstOrNull { it.exists() }
-        if (romFile != null) loadRom(romFile, movie.romName.ifEmpty { romFile.name })
-        val savedFrame = prefs.getInt("frame", 0)
-        if (romLoaded && savedFrame > 0) { seekTo(savedFrame); prefs.edit().remove("frame").apply() }
+        // v0.5: NEVER auto-load ROM/core on startup. v0.4 auto-restored the
+        // last ROM + seeked to the saved frame in onCreate, so a core crash
+        // became an unopenable crash loop. Startup is UI-only; the core is
+        // loaded lazily when the user explicitly loads a ROM (menu).
+        val crashedBefore = prefs.getBoolean("startupGuard", false)
+        prefs.edit().putBoolean("startupGuard", true).remove("frame").apply()
+        if (crashedBefore) {
+            // Previous start never finished: clear possibly bad state.
+            runCatching { File(filesDir, "autosave.json").delete() }
+            info.text = L.t("Letzter Start ist abgestürzt — Zustand zurückgesetzt. ☰ → ROM laden",
+                "Last start crashed — state reset. ☰ → Load ROM")
+        } else {
+            val movieFile = File(filesDir, "autosave.json")
+            if (movieFile.exists() && movieFile.length() in 1..20_000_000)
+                runCatching { movie.loadJson(movieFile.readText()) }
+                    .onFailure { runCatching { movieFile.delete() } }
+            if (File(filesDir, "rom.z64").exists())
+                info.text = L.t("N64 TAS — ☰ Menü → Letzte ROM laden (oder ROM laden)",
+                    "N64 TAS — ☰ Menu → Load last ROM (or Load ROM)")
+        }
         updateLabels(); refresh()
+        // Startup reached the end: clear the crash guard.
+        handler.post { prefs.edit().putBoolean("startupGuard", false).apply() }
     }
 
     private fun row(vararg views: View) = LinearLayout(this).apply {
@@ -236,6 +250,11 @@ class MainActivity : Activity() {
         })
         panel.addView(menuHeader(L.t("DATEI", "FILE")))
         panel.addView(menuItem(L.t("📂 ROM laden", "📂 Load ROM")) { pickFile(REQ_ROM) })
+        panel.addView(menuItem(L.t("↩ Letzte ROM laden", "↩ Load last ROM")) {
+            val f = listOf(File(filesDir, "rom.z64"), File(filesDir, "rom.n64"),
+                File(filesDir, "rom.v64")).firstOrNull { it.exists() }
+            if (f == null) toast(L.t("Keine ROM gespeichert", "No ROM saved yet"))
+            else loadRom(f, movie.romName.ifEmpty { f.name }) })
         panel.addView(menuItem(L.t("💾 Movie speichern (JSON)", "💾 Save movie (JSON)")) {
             createFile(REQ_MOVIE_SAVE, "movie.json", "application/json") })
         panel.addView(menuItem(L.t("📥 Movie laden (JSON)", "📥 Load movie (JSON)")) { pickFile(REQ_MOVIE_LOAD) })
@@ -298,7 +317,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(-1, -1))
         }
     }
-    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.4.0").setMessage(
+    private fun about() = AlertDialog.Builder(this).setTitle("N64 TAS v0.5.0").setMessage(
         L.t("Chimera-artiges TAS-Tool fürs Handy.\n" +
             "Piano Roll, Frame Advance, Savestates, RAM-Watch, Ton, " +
             "Movie JSON, .m64 Import/Export, Video-Export (MP4).\nCore: Mupen64Plus-Next GLES3 (libretro).\n" +
@@ -438,7 +457,20 @@ class MainActivity : Activity() {
             }.show()
     }
     private fun loadRom(file: File, name: String) {
+        try { loadRomInner(file, name) } catch (t: Throwable) {
+            romLoaded = false
+            romError(L.t("ROM laden fehlgeschlagen", "Failed to load ROM"),
+                t.toString() + "\n\n" + L.t(
+                    "Tipp: Safe/Software-Modus im ☰-Menü einschalten und erneut laden.",
+                    "Tip: enable Safe/software mode in the ☰ menu and load again."))
+        }
+    }
+    private fun loadRomInner(file: File, name: String) {
         pause()
+        if (!Native.ensureLoaded()) {
+            romError(L.t("Native Lib lädt nicht", "Native library failed to load"),
+                Native.loadError ?: "?"); return
+        }
         if (!File(corePath()).exists()) {
             romError(L.t("Core fehlt", "Core missing"), corePath()); return
         }
