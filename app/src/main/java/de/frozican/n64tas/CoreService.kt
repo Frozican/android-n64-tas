@@ -45,7 +45,7 @@ class CoreService : Service() {
         AppLog.installCrashHandler("core")
         Native.local = true
         val ok = NativeLocal.ensureLoaded()
-        AppLog.log("CoreService onCreate v0.9 pid=${android.os.Process.myPid()} libtas loaded=$ok ${NativeLocal.loadError ?: ""}")
+        AppLog.log("CoreService onCreate v0.10 pid=${android.os.Process.myPid()} libtas loaded=$ok ${NativeLocal.loadError ?: ""}")
         // v0.9: native signal handler (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE only) + write()-log armed NOW, at service
         // start, long before any core dlopen (v0.7 armed it inside init
         // and no native line ever reached the log).
@@ -62,7 +62,19 @@ class CoreService : Service() {
                 reply?.writeString(CoreProto.DESCRIPTOR); return true
             }
             data.enforceInterface(CoreProto.DESCRIPTOR)
+            if (code !in CoreProto.INIT..CoreProto.PING)
+                return super.onTransact(code, data, reply, flags)
             synchronized(lock) {
+                // v0.10 ROOT CAUSE of the v0.9 "core PING failed:
+                // Unknown exception code: 19988": AIDL-style replies MUST
+                // start with writeNoException(). The client calls
+                // reply.readException() first, which reads an int exception
+                // code — without this header it consumed the payload
+                // itself (PING's pid 19988) as a bogus exception code and
+                // threw, so EVERY transaction (PING, INIT, RUN_FRAME, ...)
+                // failed even though the core process was alive and fine.
+                // Write the header once, before any payload, for all codes.
+                reply?.writeNoException()
                 when (code) {
                     CoreProto.PING -> reply?.writeInt(android.os.Process.myPid())
                     CoreProto.INIT -> {
@@ -138,7 +150,7 @@ class CoreService : Service() {
                         reply?.writeByteArray(bytes)
                     }
                     CoreProto.LAST_ERROR -> reply?.writeString(NativeLocal.lastError())
-                    else -> return super.onTransact(code, data, reply, flags)
+                    else -> Unit // unreachable: range-checked above
                 }
             }
             return true

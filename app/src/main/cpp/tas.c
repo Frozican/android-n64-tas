@@ -135,7 +135,7 @@ static void log_open(void){
     // :core died in onCreate before any ROM load, and BIND_AUTO_CREATE
     // restarted it forever. Never use raw syscall numbers; gettid()
     // is a plain bionic wrapper.
-    flog("=== N64 TAS v0.9 core log, pid=%d tid=%d log_fd=%d path=%s ===",
+    flog("=== N64 TAS v0.10 core log, pid=%d tid=%d log_fd=%d path=%s ===",
         (int)getpid(),(int)gettid(),log_fd,path);
     if(log_fd<0) __android_log_print(ANDROID_LOG_ERROR,"n64tas","cannot open log %s",path);
 }

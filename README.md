@@ -5,12 +5,13 @@ frame, edit inputs (buttons + analog stick) in a piano roll, and save
 your movie. Sister project of
 [android-snes-tas](https://github.com/Frozican/android-snes-tas).
 
-## Features (v0.9)
+## Features (v0.10)
 - Load a ROM via file picker (your own `.n64`/`.z64`/`.v64`, copied internally).
   Byte order is detected from the ROM magic (not the extension — a `.n64`
   file can contain v64 data) and normalised to z64 before loading
 - **Two cores**: Mupen64Plus-Next GLES3 first; if it dies/fails on your
   device, **Parallel N64** is tried automatically as fallback (v0.8)
+- v0.10: fixed Binder reply format (missing writeNoException header made every core transaction fail, e.g. PING read the pid as an exception code)
 - v0.9: fixed SIGSYS death loop (raw syscall number was kexec_load on arm64); core-service restart backoff/cap
 - **Core runs in its own process (`:core`)** since v0.7: a native crash
   during ROM load kills only the core process, the app stays open and

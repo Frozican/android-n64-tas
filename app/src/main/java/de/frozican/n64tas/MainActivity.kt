@@ -107,7 +107,7 @@ class MainActivity : Activity() {
         AppLog.installCrashHandler("ui")
         val prevCrash = AppLog.previousLoadCrash()
         if (prevCrash == null) AppLog.rotate() // keep crash log intact otherwise
-        AppLog.log("MainActivity onCreate v0.9 prevLoadCrash=$prevCrash")
+        AppLog.log("MainActivity onCreate v0.10 prevLoadCrash=$prevCrash")
         Native.onCoreDied = { runOnUiThread { onCoreDied() } }
         Native.bind(this) // core runs in :core process; bind early
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
