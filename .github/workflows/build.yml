@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag"
-        required: true
-        default: "v0.10"
+        description: "Release tag (optional, defaults to VERSION.txt)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -18,6 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Resolve release tag
+        id: version
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$(tr -d '[:space:]' < VERSION.txt)" >> "$GITHUB_OUTPUT"
+          fi
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -45,8 +53,8 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag || 'v0.10' }}
-          name: Android N64 TAS ${{ inputs.tag || 'v0.10' }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Android N64 TAS ${{ steps.version.outputs.tag }}
           body: |
             Android N64 TAS app.
             Debug-signed APK. Load your own ROM.
